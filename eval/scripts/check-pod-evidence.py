@@ -135,13 +135,19 @@ def offline():
                       f"{label} 列表有对象的归属 UID 缺失或无效", 0, source == "pods"))
 
     for source, label in (("pods", "Pod"), ("replicasets", "ReplicaSet")):
-        case = copy.deepcopy(complete)
-        case["deployment"].pop("status")
-        case["replicasets"][0].pop("status")
-        del case[source][0]["metadata"]["ownerReferences"]
-        cases.append((f"{source}-owner-references-and-status-missing", case,
-                      f"{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
-                      0, source == "pods"))
+        for shape in ("omitted", "empty"):
+            case = copy.deepcopy(complete)
+            case["deployment"].pop("status")
+            case["replicasets"][0].pop("status")
+            metadata = case[source][0]["metadata"]
+            if shape == "omitted":
+                del metadata["ownerReferences"]
+                name = f"{source}-owner-references-and-status-missing"
+            else:
+                metadata["ownerReferences"] = []
+                name = f"{source}-empty-owner-references-and-status-missing"
+            cases.append((name, case, f"{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
+                          0, source == "pods"))
 
     for conflicting in (False, True):
         case = copy.deepcopy(complete)
@@ -188,11 +194,14 @@ def offline():
         standalone["status"]["phase"] = "Succeeded"
         case = copy.deepcopy(complete)
         case["pods"].append(standalone)
-        path.write_text(json.dumps(case), encoding="utf-8")
-        result = findings(run_cli(["--snapshot", str(path)]))
-        assert "insufficient_evidence" not in result and "workload_no_pods" not in result, result.keys()
-        assert "hard ≥2" in result["quota_exceeded"]["detail"]
-        print("PASS ownerless-pod-with-complete-controller-status")
+        for shape in ("omitted", "empty"):
+            if shape == "empty":
+                standalone["metadata"]["ownerReferences"] = []
+            path.write_text(json.dumps(case), encoding="utf-8")
+            result = findings(run_cli(["--snapshot", str(path)]))
+            assert "insufficient_evidence" not in result and "workload_no_pods" not in result, result.keys()
+            assert "hard ≥2" in result["quota_exceeded"]["detail"]
+            print(f"PASS ownerless-pod-with-{shape}-references-and-complete-controller-status")
 
     for name in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
         args = ["--snapshot", str(ROOT / "eval" / "fixtures" / f"{name}.snapshot.json")]

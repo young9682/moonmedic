@@ -86,9 +86,9 @@ fn diagnose_workload(
         "\{label} 列表有对象的归属 UID 缺失或无效",
       )
     }
-    if !status_known && objects.iter().any(omits_owner_references) {
+    if !status_known && objects.iter().any(lacks_owner_references) {
       ownership_gaps.push(
-        "\{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
+        "\{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用（归属字段省略或为空数组）",
       )
     }
   }
@@ -260,11 +260,15 @@ fn has_replica_counts(raw : Json) -> Bool {
 }
 
 ///|
-/// An omitted field can also represent a genuine ownerless object. Without
-/// controller counters the snapshot cannot establish an exact owned count.
-fn omits_owner_references(raw : Json) -> Bool {
-  field(raw, "metadata") is Object(metadata) &&
-  metadata.get("ownerReferences") is None
+/// An omitted or empty field can represent a genuine ownerless object.
+/// Without controller counters it cannot establish an exact owned count.
+fn lacks_owner_references(raw : Json) -> Bool {
+  guard field(raw, "metadata") is Object(metadata) else { return false }
+  match metadata.get("ownerReferences") {
+    None => true
+    Some(Array(refs)) => refs.is_empty()
+    _ => false
+  }
 }
 
 ///|
