@@ -197,6 +197,9 @@ with TemporaryDirectory() as folder:
     # With the old version already removed, two new Pods are still missing.
     # All caps below 4, including the one that has headroom now, must rise.
     partial = deepcopy(base)
+    partial["deployment"]["status"].update(
+        replicas=1, readyReplicas=1, availableReplicas=1, updatedReplicas=1,
+    )
     new, old = partial["replicasets"]
     new["spec"]["replicas"] = 3
     new["status"] = {"replicas": 1, "availableReplicas": 1}
