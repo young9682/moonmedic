@@ -304,12 +304,14 @@ pub fn QuotaFact::hard_quantity(self : QuotaFact, resource : String) -> String? 
 /// Build workload facts by walking Deployment -> ReplicaSet -> Pod count.
 /// `pod_count` is the number of Pods whose ownerReference points at any of
 /// the owned ReplicaSets. The count is exact only when pod_count_gaps is empty.
+/// Callers supplying only a total retain the legacy quota estimate.
 pub fn WorkloadFacts::from_deployment(
   deployment_raw : Json,
   replicasets : Array[Json],
   events~ : Array[EventFact],
   quotas~ : Array[QuotaFact],
   pod_count~ : Int32,
+  non_terminal_pod_count? : Int32,
   pods_status~ : ListStatus,
   events_status~ : ListStatus,
   replicasets_status~ : ListStatus = Available,
@@ -416,6 +418,7 @@ pub fn WorkloadFacts::from_deployment(
     events,
     quotas,
     pod_count,
+    non_terminal_pod_count: non_terminal_pod_count.unwrap_or(pod_count),
     pod_count_gaps: gaps,
     pod_missing: gaps.is_empty() && pod_count == 0 && desired > 0,
     replicasets_status,

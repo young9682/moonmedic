@@ -158,6 +158,38 @@ def offline():
         print("PASS intentionally-scaled-to-zero")
 
 
+def terminal_quota():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "terminal-pod.snapshot.json"
+        args = ["--snapshot", str(path)]
+        for name, phase, existing in (
+            ("e01-quota-zero-pods", "Failed", 0),
+            ("e02-quota-partial-pods", "Succeeded", 1),
+        ):
+            case = fixture(name)
+            rs = case["replicasets"][0]["metadata"]
+            case["pods"].append({
+                "metadata": {
+                    "name": "terminal-pod",
+                    "namespace": case["ns"],
+                    "uid": "terminal-pod",
+                    "ownerReferences": [{"kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
+                },
+                "status": {"phase": phase},
+            })
+            path.write_text(json.dumps(case), encoding="utf-8")
+            result = findings(run_cli(args))
+            assert "workload_no_pods" not in result and "insufficient_evidence" not in result, result.keys()
+            quota = result["quota_exceeded"]
+            assert f"还差 {2 - existing} 个" in quota["detail"] and "hard ≥2" in quota["detail"], quota["detail"]
+            count_refs = {item["field_path"]: item["observed_value"] for item in quota["evidence_refs"]
+                          if item["source"] == "snapshot"}
+            assert count_refs["owned_pod_count"] == str(existing + 1), count_refs
+            assert count_refs["owned_non_terminal_pod_count"] == str(existing), count_refs
+            assert "hard ≥2" in run_cli(args, markdown=True)
+            print(f"PASS quota-with-{phase.lower()}-pod")
+
+
 def api_pages():
     snapshot = known_ready_snapshot()
     filler = {
@@ -231,4 +263,5 @@ def api_pages():
 
 if __name__ == "__main__":
     offline()
+    terminal_quota()
     api_pages()

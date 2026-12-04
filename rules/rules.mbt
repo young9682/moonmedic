@@ -530,6 +530,15 @@ fn rule_quota_exceeded(facts : WorkloadFacts) -> Finding? {
         observed_value="\{facts.pod_count}",
       ),
     )
+    refs.push(
+      evidence_ref(
+        source="snapshot",
+        resource_kind="Deployment",
+        object_name=facts.name,
+        field_path="owned_non_terminal_pod_count",
+        observed_value="\{facts.non_terminal_pod_count}",
+      ),
+    )
   }
   Some({
     rule_id: "quota_exceeded",
@@ -552,7 +561,7 @@ fn pods_quota_recommendation(
   used : Double,
   hard : Double,
 ) -> String? {
-  let needed = facts.desired - facts.pod_count
+  let needed = facts.desired - facts.non_terminal_pod_count
   if needed <= 0 ||
     !facts.pod_count_gaps.is_empty() ||
     !facts.quotas_status.is_usable() {

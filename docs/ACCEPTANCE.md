@@ -16,7 +16,7 @@ moon fmt --check
 moon check
 moon test                                       # 56/56
 bash eval/scripts/run-all.sh                     # pass=15 fail=0
-python -X utf8 eval/scripts/check-pod-evidence.py # 25 项离线快照和本地 API 检查
+python -X utf8 eval/scripts/check-pod-evidence.py # 离线快照和本地 API 检查
 python -X utf8 eval/scripts/check-rollout-inputs.py
 ```
 

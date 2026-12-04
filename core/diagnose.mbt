@@ -64,7 +64,10 @@ fn diagnose_workload(
       []
     },
   )
-  let pod_count = count_owned_pods(scoped_replicasets, snapshot.pods)
+  let (pod_count, non_terminal_pod_count) = count_owned_pods(
+    scoped_replicasets,
+    snapshot.pods,
+  )
   let ownership_gaps : Array[String] = []
   for
     (label, objects) in [
@@ -85,6 +88,7 @@ fn diagnose_workload(
         events=scoped_events,
         quotas~,
         pod_count~,
+        non_terminal_pod_count~,
         ownership_gaps~,
         replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
@@ -251,9 +255,12 @@ fn has_invalid_owner_reference(raw : Json) -> Bool {
 }
 
 ///|
-/// Count Pods whose ownerReference points at any owned ReplicaSet. This is
-/// the "did the controller manage to create anything?" signal.
-fn count_owned_pods(replicasets : Array[Json], pods : Array[Json]) -> Int32 {
+/// Count all owned Pod objects for the zero-Pod rule and non-terminal Pods
+/// for estimates based on the Kubernetes `pods` quota.
+fn count_owned_pods(
+  replicasets : Array[Json],
+  pods : Array[Json],
+) -> (Int32, Int32) {
   let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
@@ -262,6 +269,7 @@ fn count_owned_pods(replicasets : Array[Json], pods : Array[Json]) -> Int32 {
     }
   }
   let mut count = 0
+  let mut non_terminal_count = 0
   for pod in pods {
     let mut owned = false
     for uid in uids {
@@ -272,9 +280,13 @@ fn count_owned_pods(replicasets : Array[Json], pods : Array[Json]) -> Int32 {
     }
     if owned {
       count = count + 1
+      match field(field(pod, "status"), "phase") {
+        String("Failed") | String("Succeeded") => ()
+        _ => non_terminal_count = non_terminal_count + 1
+      }
     }
   }
-  count
+  (count, non_terminal_count)
 }
 
 ///|
