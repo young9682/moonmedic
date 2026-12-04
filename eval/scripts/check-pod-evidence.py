@@ -19,15 +19,16 @@ def fixture(name):
     return json.loads((ROOT / "eval" / "fixtures" / f"{name}.snapshot.json").read_text(encoding="utf-8"))
 
 
-def run_cli(args, *, markdown=False, env=None):
+def run_cli(args, *, markdown=False, env=None, exit_code=0):
     installed = os.environ.get("MOONMEDIC_BIN")
     cli = [str(Path(installed).resolve())] if installed else ["moon", "run", "cmd/main", "--"]
     command = [*cli, *args]
-    output = subprocess.check_output(
+    result = subprocess.run(
         command if markdown else [*command, "--json"],
-        cwd=ROOT, encoding="utf-8", env=env,
+        cwd=ROOT, encoding="utf-8", env=env, capture_output=True,
     )
-    return output if markdown else json.loads(output)
+    assert result.returncode == exit_code, (result.returncode, result.stdout, result.stderr)
+    return result.stdout if markdown else json.loads(result.stdout)
 
 
 def save_evidence(name, snapshot, report, markdown):
@@ -290,7 +291,12 @@ def api_pages():
             url = urlsplit(self.path)
             key = url.path.rsplit("/", 1)[-1]
             if key == snapshot["target_name"]:
-                self.send_json(snapshot["deployment"])
+                if "/pods/" in url.path:
+                    self.send_json({"kind": "Status", "reason": "NotFound", "code": 404}, status=404)
+                elif self.server.deny_deployment:
+                    self.send_json({"kind": "Status", "reason": "Forbidden", "code": 403}, status=403)
+                else:
+                    self.send_json(snapshot["deployment"])
                 return
             assert parse_qs(url.query) == {"limit": ["1000"]}, url
             if key == "replicasets":
@@ -299,9 +305,9 @@ def api_pages():
             keys = {"resourcequotas": "quotas", "limitranges": "limit_ranges"}
             self.send_json({"metadata": {}, "items": snapshot[keys.get(key, key)]})
 
-        def send_json(self, payload):
+        def send_json(self, payload, *, status=200):
             body = json.dumps(payload).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -312,6 +318,7 @@ def api_pages():
 
     with ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler) as server:
         server.summary_requests = 0
+        server.deny_deployment = False
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -341,6 +348,22 @@ def api_pages():
             check_degraded(run_cli(args, env=env), "truncated(seen=0)")
             assert server.summary_requests == 0
             print("PASS incomplete-evidence-skips-llm")
+
+            server.deny_deployment = True
+            for mode, cli_args in (("explicit", args), ("fallback", args[1:])):
+                report = run_cli(cli_args, env=env, exit_code=1)
+                assert report["target_kind"] == "Deployment" and report["phase"] == "Unknown", report
+                result = findings(report)
+                assert set(result) == {"insufficient_evidence"}, result
+                warning = result["insufficient_evidence"]
+                assert warning["layer"] == "insufficient", warning
+                assert any(ref["resource_kind"] == "Deployment" and ref["field_path"] == "GET"
+                           and "HTTP 403" in ref["observed_value"] for ref in warning["evidence_refs"]), warning
+                assert not report.get("summary")
+                markdown = run_cli(cli_args, env=env, exit_code=1, markdown=True)
+                assert "[insufficient_evidence]" in markdown and "HTTP 403" in markdown, markdown
+                assert server.summary_requests == 0
+                print(f"PASS deployment-get-403-{mode}")
         finally:
             server.shutdown()
             thread.join()

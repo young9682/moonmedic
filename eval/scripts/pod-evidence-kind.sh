@@ -53,13 +53,13 @@ stop_proxy() {
 }
 trap stop_proxy EXIT
 start_proxy() {
-  local port=$1
-  shift
+  local port=$1 ready_path=$2
+  shift 2
   kubectl "$@" proxy --address=127.0.0.1 --port="$port" >"$out/proxy-$port.log" 2>&1 &
   proxy=$!
   export MOONMEDIC_SERVER="http://127.0.0.1:$port"
   for _ in {1..30}; do
-    if curl -fsS "$MOONMEDIC_SERVER/apis/apps/v1/namespaces/$ns/deployments/healthy" >/dev/null 2>&1; then
+    if curl -fsS "$MOONMEDIC_SERVER$ready_path" >/dev/null 2>&1; then
       return 0
     fi
     kill -0 "$proxy"
@@ -80,7 +80,8 @@ assert_healthy() {
   jq -e '(.findings | length) == 0 and .target_kind == "Deployment" and .phase == "Deployment"' "$1" >/dev/null
 }
 
-start_proxy 8011
+deployment_path="/apis/apps/v1/namespaces/$ns/deployments/healthy"
+start_proxy 8011 "$deployment_path"
 diagnose healthy >"$out/before-diagnosis.json"
 assert_healthy "$out/before-diagnosis.json"
 stop_proxy
@@ -94,7 +95,7 @@ for denied in replicasets pods; do
     allowed_path=$denied_path
     denied_path="/api/v1/namespaces/$ns/pods"
   fi
-  start_proxy "$port" --as="$identity"
+  start_proxy "$port" "$deployment_path" --as="$identity"
   code=$(curl -sS -o "$out/without-$denied-denied.json" -w '%{http_code}' "$MOONMEDIC_SERVER$denied_path")
   test "$code" = 403
   curl -fsS "$MOONMEDIC_SERVER$allowed_path" >"$out/without-$denied-allowed.json"
@@ -113,7 +114,32 @@ for denied in replicasets pods; do
   port=$((port + 1))
 done
 
-start_proxy 8011
+"${k[@]}" create serviceaccount without-deployment
+"${k[@]}" create role without-deployment --verb=list --resource=pods,replicasets.apps
+"${k[@]}" create rolebinding without-deployment \
+  --role=without-deployment --serviceaccount="$ns:without-deployment"
+pods_path="/api/v1/namespaces/$ns/pods?labelSelector=app%3Dhealthy"
+start_proxy "$port" "$pods_path" --as="system:serviceaccount:$ns:without-deployment"
+code=$(curl -sS -o "$out/without-deployment-denied.json" -w '%{http_code}' "$MOONMEDIC_SERVER$deployment_path")
+test "$code" = 403
+curl -fsS "$MOONMEDIC_SERVER$pods_path" >"$out/without-deployment-allowed.json"
+jq -e '(.items | length) == 2 and all(.items[];
+  any(.status.conditions[]; .type == "Ready" and .status == "True"))' \
+  "$out/without-deployment-allowed.json" >/dev/null
+code=0
+diagnose healthy >"$out/without-deployment-diagnosis.json" || code=$?
+printf '%s\n' "$code" >"$out/without-deployment-exit-code.txt"
+test "$code" = 1
+jq -e '
+  .target_kind == "Deployment" and .phase == "Unknown" and
+  (.findings | map(.rule_id)) == ["insufficient_evidence"] and
+  any(.findings[0].evidence_refs[];
+    .resource_kind == "Deployment" and .object_name == "healthy" and
+    .field_path == "GET" and (.observed_value | contains("HTTP 403")))
+' "$out/without-deployment-diagnosis.json" >/dev/null
+stop_proxy
+
+start_proxy 8011 "$deployment_path"
 capture_healthy after
 diagnose healthy >"$out/after-diagnosis.json"
 assert_healthy "$out/after-diagnosis.json"

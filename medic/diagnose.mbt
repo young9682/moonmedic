@@ -105,6 +105,8 @@ pub async fn diagnose_workload(
         _ => result.diagnosis
       }
     }
+    Err(message) if deployment_get_forbidden(message) =>
+      deployment_get_denied(target, name~, message, [])
     Err(message) => {
       let notes = ["工作负载读取失败:\{message}"]
       {
@@ -157,6 +159,8 @@ pub async fn diagnose_target(
         _ => diagnosis
       }
     }
+    Err(message) if deployment_get_forbidden(message) =>
+      deployment_get_denied(target, name~, message, snapshot.notes)
     Err(message) => {
       let result = @core.diagnose(snapshot)
       let notes : Array[String] = []
@@ -166,6 +170,50 @@ pub async fn diagnose_target(
       notes.push("同名 Deployment 诊断也失败:\{message}")
       { ..result.diagnosis, notes, }
     }
+  }
+}
+
+///|
+fn deployment_get_forbidden(message : String) -> Bool {
+  message.has_prefix("HTTP 403:") || message.has_prefix("HTTP 403 (")
+}
+
+///|
+fn deployment_get_denied(
+  target : @tools.K8sTarget,
+  name~ : String,
+  message : String,
+  previous_notes : Array[String],
+) -> @rules.Diagnosis {
+  let failure = "工作负载读取失败:\{message}"
+  let notes = previous_notes.copy()
+  notes.push(failure)
+  let finding : @rules.Finding = {
+    rule_id: "insufficient_evidence",
+    title: "证据不足，未能读取 Deployment",
+    detail: "请检查目标 Deployment 的 GET 权限并重新采集。",
+    confidence: 0.2,
+    evidence: [failure],
+    evidence_refs: [
+      {
+        source: "apiserver",
+        resource_kind: "Deployment",
+        object_name: name,
+        field_path: "GET",
+        observed_value: message,
+        observed_at: None,
+        resource_version: None,
+      },
+    ],
+  }
+  {
+    ns: target.ns,
+    target: name,
+    target_kind: "Deployment",
+    phase: "Unknown",
+    findings: [finding],
+    notes,
+    summary: None,
   }
 }
 

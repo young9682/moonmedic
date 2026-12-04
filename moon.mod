@@ -17,4 +17,5 @@ description = "Kubernetes troubleshooting agent written in MoonBit - a doctor fo
 import {
   "cxh04/kubemoon@0.1.1",
   "moonbitlang/async@0.22.9",
+  "moonbitlang/x@0.5.5",
 }

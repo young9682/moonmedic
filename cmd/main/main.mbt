@@ -106,6 +106,14 @@ async fn main {
     } else {
       println(@report.render_markdown(diagnosis))
     }
+    // A denied Deployment GET prevents diagnosis of the target itself.
+    if diagnosis.target_kind == "Deployment" &&
+      diagnosis.phase == "Unknown" &&
+      diagnosis.findings
+      .iter()
+      .any(fn(finding) { finding.rule_id == "insufficient_evidence" }) {
+      @sys.exit(1)
+    }
     return
   }
   // No operands: list pods in the default namespace.

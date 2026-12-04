@@ -130,6 +130,10 @@ moon run cmd/main -- prod payments-api
 `--agent` 可显式启用 LLM 工具循环(Pod 路径);默认走确定性的
 `诊断目标 → 快照 → core → 可选归纳` 路径。
 
+读取目标 Deployment 的 GET 请求返回 HTTP 403 时，CLI 会先输出包含
+`insufficient_evidence` 的完整报告，再以退出码 `1` 结束。显式指定 Deployment
+和从 Pod 回退到同名 Deployment 时均适用。
+
 ### 环境变量
 
 | 变量 | 说明 | 默认 |
