@@ -2,11 +2,11 @@
 
 仓库提供 Pod 与 Deployment 的只读诊断。Deployment 路径覆盖零 Pod、部分副本、准入拒绝、证据不足和受配额限制的滚动发布。MoonBit 核心生成 Markdown 与 JSON 所需的诊断结果。[申报书](项目申报书.md) · [三分钟演示](DEMO.md)
 
-## 0.1.3 重提验收说明
+## 0.1.4 重提验收说明
 
-《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.3 继续校验离线快照的归属证据。整个 ownerReferences 缺失且控制器副本计数不可用时，报告归属总数未知。发现重复 Pod UID 时，报告列出 UID，并从计数中剔除对应记录。配额缺口按归属的非终态 Pod 估算。
+《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.4 在归属引用缺失或为空且控制器副本计数不可用时，明确报告证据不足。Pod 自身 UID 缺失、无效或重复时，报告身份不确定，并只用 UID 可确认唯一的记录计算观察下限。配额缺口估算使用归属的非终态 Pod。
 
-在全新的 Linux 环境从 Mooncakes 安装 0.1.3 后，同一二进制通过了 Kubernetes v1.33.1 kind 集群复验和 34 项离线及受控 API 检查。实际零 Pod 的对照仍报告零 Pod 和配额超限。ReplicaSet LIST 和 Pod LIST 分别返回 HTTP 403 时，两次都保留控制器报告的 2 个就绪副本，并将归属总数标为未知。离线回放覆盖缺失归属 UID、缺失整段归属引用和控制器状态，以及相同或冲突的重复 Pod 记录。加入 Failed 或 Succeeded Pod 的两个对照均给出正确的 `hard ≥2`。[Mooncakes 0.1.3](https://mooncakes.io/docs/young9682/moonmedic@0.1.3) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/47336977472) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/bb75435a973edc4773f1e99d778ccf70d5a61ed9/eval/results/mooncakes-0.1.3-pod-evidence.zip)
+在全新的 Linux 环境从 Mooncakes 安装 0.1.4 后，同一二进制通过了 Kubernetes v1.33.1 kind 集群复验和 41 项离线及受控 API 检查。真实零 Pod 的对照仍报告零 Pod 和配额超限。ReplicaSet LIST 或 Pod LIST 返回 HTTP 403 时，CLI 均保留控制器报告的 2 个就绪副本，并将归属总数标为未知。空归属数组与控制器计数缺失的对照均降级。缺失或无效 Pod UID 的对照提示无法可靠去重。加入 Failed 或 Succeeded Pod 的两个配额对照均给出 `hard ≥2`。[Mooncakes 0.1.4](https://mooncakes.io/docs/young9682/moonmedic@0.1.4) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/47341194295) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/f2d388e3115e977a9f64f83d0f7ed98feded08ff/eval/results/mooncakes-0.1.4-pod-evidence.zip)
 
 ## 从全新检出验证
 
@@ -36,7 +36,7 @@ python -X utf8 eval/scripts/check-rollout-inputs.py
 
 ## 真实集群验证
 
-手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，用 Mooncakes 安装出的二进制执行 CLI 回归和 kind 脚本。`registry-install.txt` 记录安装版本、源码提交和二进制 SHA-256。`offline-checks.txt` 记录回归结果，`offline/` 保存八个离线反例的输入及 JSON、Markdown 输出。公开 ZIP 也保留真实集群的 Deployment、RS、Pod、配额和原始 HTTP 403 响应。[0.1.3 源码](https://github.com/young9682/moonmedic/commit/df6d928706f56f28943f1ce74bec09ac25dedce2) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
+手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，用 Mooncakes 安装出的二进制执行 CLI 回归和 kind 脚本。`registry-install.txt` 记录安装版本、源码提交和二进制 SHA-256。`offline-checks.txt` 记录回归结果，`offline/` 保存 14 个离线反例的输入及 JSON、Markdown 输出。公开 ZIP 也保留真实集群的 Deployment、RS、Pod、配额和原始 HTTP 403 响应。[0.1.4 源码](https://github.com/young9682/moonmedic/commit/250e9cb3ad08d6f86170623fa6d2800abaaab8e9) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
 
 列表续页与 1,000 条上限由本地受控 API 响应验证。短页和空页只要有续页标记就属于截断，刚好 1,000 条且没有续页标记的完整响应可正常计数。部署与列表分次读取，计数矛盾时输出观测差异并提示重新采集。
 
