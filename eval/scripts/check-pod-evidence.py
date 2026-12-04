@@ -20,12 +20,26 @@ def fixture(name):
 
 
 def run_cli(args, *, markdown=False, env=None):
-    command = ["moon", "run", "cmd/main", "--", *args]
+    installed = os.environ.get("MOONMEDIC_BIN")
+    cli = [str(Path(installed).resolve())] if installed else ["moon", "run", "cmd/main", "--"]
+    command = [*cli, *args]
     output = subprocess.check_output(
         command if markdown else [*command, "--json"],
         cwd=ROOT, encoding="utf-8", env=env,
     )
     return output if markdown else json.loads(output)
+
+
+def save_evidence(name, snapshot, report, markdown):
+    directory = os.environ.get("MOONMEDIC_EVIDENCE_DIR")
+    if not directory:
+        return
+    out = Path(directory)
+    out.mkdir(parents=True, exist_ok=True)
+    for suffix, value in (("snapshot", snapshot), ("diagnosis", report)):
+        text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+        (out / f"{name}.{suffix}.json").write_text(text, encoding="utf-8")
+    (out / f"{name}.report.md").write_text(markdown, encoding="utf-8")
 
 
 def findings(report):
@@ -132,6 +146,8 @@ def offline():
             markdown = run_cli(args, markdown=True)
             assert "归属 Pod 总数无法确定" in markdown and reason in markdown, markdown
             assert "[workload_no_pods]" not in markdown and "hard ≥" not in markdown, markdown
+            if name.endswith("-owner-uid-and-status-missing"):
+                save_evidence(name, case, result, markdown)
             print(f"PASS {name}")
 
         path.write_text(json.dumps(complete), encoding="utf-8")
@@ -178,7 +194,8 @@ def terminal_quota():
                 "status": {"phase": phase},
             })
             path.write_text(json.dumps(case), encoding="utf-8")
-            result = findings(run_cli(args))
+            report = run_cli(args)
+            result = findings(report)
             assert "workload_no_pods" not in result and "insufficient_evidence" not in result, result.keys()
             quota = result["quota_exceeded"]
             assert f"还差 {2 - existing} 个" in quota["detail"] and "hard ≥2" in quota["detail"], quota["detail"]
@@ -186,8 +203,11 @@ def terminal_quota():
                           if item["source"] == "snapshot"}
             assert count_refs["owned_pod_count"] == str(existing + 1), count_refs
             assert count_refs["owned_non_terminal_pod_count"] == str(existing), count_refs
-            assert "hard ≥2" in run_cli(args, markdown=True)
-            print(f"PASS quota-with-{phase.lower()}-pod")
+            markdown = run_cli(args, markdown=True)
+            assert "hard ≥2" in markdown
+            label = f"quota-with-{phase.lower()}-pod"
+            save_evidence(label, case, report, markdown)
+            print(f"PASS {label}")
 
 
 def api_pages():
