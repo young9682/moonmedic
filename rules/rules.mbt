@@ -553,7 +553,9 @@ fn pods_quota_recommendation(
   hard : Double,
 ) -> String? {
   let needed = facts.desired - facts.pod_count
-  if needed <= 0 || !facts.pods_status.is_usable() {
+  if needed <= 0 ||
+    !facts.pod_count_gaps.is_empty() ||
+    !facts.quotas_status.is_usable() {
     return None
   }
   let required = used + needed.to_double()
@@ -664,10 +666,6 @@ fn rule_replicaset_create_failed(facts : WorkloadFacts) -> Finding? {
 /// a Pod-only diagnosis cannot see.
 fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
   if !facts.pod_missing {
-    return None
-  }
-  // "Zero Pods" is only a fact when the Pods list itself is trustworthy.
-  if !facts.pods_status.is_usable() {
     return None
   }
   let failed : Array[EventFact] = []
@@ -830,9 +828,29 @@ fn rule_deployment_stalled(facts : WorkloadFacts) -> Finding? {
 /// "insufficient evidence" instead of letting "the API said no" read as
 /// "the cluster has none".
 fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
-  let reasons : Array[String] = []
-  if !facts.pods_status.is_usable() {
-    reasons.push("Pods 列表: \{facts.pods_status.label()}")
+  let reasons = facts.pod_count_gaps.copy()
+  let refs : Array[Evidence] = []
+  for
+    (name, status) in [
+      ("replicasets", facts.replicasets_status),
+      ("pods", facts.pods_status),
+      ("quotas", facts.quotas_status),
+      ("events", facts.events_status),
+    ] {
+    if !status.is_usable() {
+      refs.push(
+        evidence_ref(
+          source="snapshot",
+          resource_kind="ListStatus",
+          object_name=name,
+          field_path="data_status." + name,
+          observed_value=status.label(),
+        ),
+      )
+    }
+  }
+  if !facts.quotas_status.is_usable() {
+    reasons.push("ResourceQuota 列表: \{facts.quotas_status.label()}")
   }
   if !facts.events_status.is_usable() {
     reasons.push("Events 列表: \{facts.events_status.label()}")
@@ -840,30 +858,37 @@ fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
   if reasons.is_empty() {
     return None
   }
+  if !facts.pod_count_gaps.is_empty() {
+    reasons.push("归属 Pod 总数无法确定")
+    if facts.pod_count > 0 {
+      reasons.push("快照中至少观察到 \{facts.pod_count} 个归属 Pod")
+    }
+    for
+      (field, value) in [
+        ("status.readyReplicas", facts.ready),
+        ("status.availableReplicas", facts.available),
+      ] {
+      if value > 0 {
+        reasons.push("Deployment 报告 \{field} = \{value}")
+        refs.push(
+          evidence_ref(
+            source="deployment",
+            resource_kind="Deployment",
+            object_name=facts.name,
+            field_path=field,
+            observed_value="\{value}",
+          ),
+        )
+      }
+    }
+  }
   Some({
     rule_id: "insufficient_evidence",
-    title: "采集不完整,诊断降级为部分证据",
-    detail: "以下数据源不可用或被截断,依赖它们的结论已降级或不输出;请修复采集权限、放大分页上限后重试。",
+    title: "证据不足，诊断已降级",
+    detail: "请检查采集权限和快照完整性，并在对象状态稳定后重新采集。",
     confidence: 0.2,
     evidence: reasons,
-    evidence_refs: [
-      evidence_ref(
-        source="snapshot",
-        resource_kind="ListStatus",
-        object_name="pods",
-        field_path="data_status.pods",
-        observed_value=facts.pods_status.label(),
-        observed_at=None,
-      ),
-      evidence_ref(
-        source="snapshot",
-        resource_kind="ListStatus",
-        object_name="events",
-        field_path="data_status.events",
-        observed_value=facts.events_status.label(),
-        observed_at=None,
-      ),
-    ],
+    evidence_refs: refs,
   })
 }
 

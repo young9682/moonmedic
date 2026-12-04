@@ -45,7 +45,7 @@ fn diagnose_workload(
   quotas : Array[@rules.QuotaFact],
 ) -> SnapshotDiagnosis {
   let deployment_uid = match snapshot.deployment {
-    Some(raw) => @rules.object_uid(raw)
+    Some(raw) => @rules.object_uid(raw).filter(fn(uid) { !uid.is_empty() })
     None => None
   }
   // Scope the ReplicaSet list to the target Deployment before counting Pods:
@@ -73,7 +73,9 @@ fn diagnose_workload(
         events=scoped_events,
         quotas~,
         pod_count~,
+        replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
+        quotas_status=snapshot.quotas_status,
         events_status=snapshot.events_status,
       )
     None =>
@@ -83,7 +85,9 @@ fn diagnose_workload(
         name=snapshot.target_name,
         events=scoped_events,
         quotas~,
+        replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
+        quotas_status=snapshot.quotas_status,
         events_status=snapshot.events_status,
       )
   }
@@ -92,9 +96,15 @@ fn diagnose_workload(
   if scoped_by_uid &&
     scoped_replicasets.length() >= 2 &&
     snapshot.deployment is Some(dep) {
-    match rollout_finding(snapshot, dep, scoped_replicasets) {
-      Ok(finding) => findings.push(finding)
-      Err(reason) => notes.push("滚动发布路径未判定：" + reason)
+    if facts.pod_count_gaps.is_empty() {
+      match rollout_finding(snapshot, dep, scoped_replicasets) {
+        Ok(finding) => findings.push(finding)
+        Err(reason) => notes.push("滚动发布路径未判定：" + reason)
+      }
+    } else {
+      notes.push(
+        "滚动发布路径未判定：归属 Pod 计数证据不完整",
+      )
     }
   }
   if snapshot.deployment is None {
@@ -103,11 +113,11 @@ fn diagnose_workload(
     )
   }
   if scoped_by_uid is false && snapshot.deployment is Some(_) {
-    notes.push(
-      "Deployment 缺少 uid,无法按归属过滤 ReplicaSet;Pod 计数可能包含同 namespace 其他工作负载,证据不完整",
-    )
+    notes.push("Deployment 缺少 UID，无法按归属过滤 ReplicaSet")
   }
-  if facts.replicasets.length() == 0 {
+  if facts.replicasets.length() == 0 &&
+    scoped_by_uid &&
+    snapshot.replicasets_status.is_usable() {
     notes.push(
       "未发现归属该 Deployment 的 ReplicaSet,无法确认控制器是否尝试创建 Pod",
     )
@@ -188,8 +198,7 @@ fn parse_quotas(items : Array[Json]) -> Array[@rules.QuotaFact] {
 ///|
 /// Keep only ReplicaSets owned by the target Deployment (ownerReference UID
 /// match). When the Deployment UID is unavailable, scoping is impossible:
-/// return the unfiltered list and report the degradation explicitly - the
-/// caller must never present a possibly-polluted count as exact.
+/// no ReplicaSet can be attributed to the target.
 fn owned_replicasets(
   replicasets : Array[Json],
   deployment_uid : String?,
@@ -204,7 +213,7 @@ fn owned_replicasets(
       }
       (owned, true)
     }
-    None => (replicasets, false)
+    None => ([], false)
   }
 }
 
@@ -215,8 +224,8 @@ fn count_owned_pods(replicasets : Array[Json], pods : Array[Json]) -> Int32 {
   let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
-      Some(uid) => uids.push(uid)
-      None => ()
+      Some(uid) if !uid.is_empty() => uids.push(uid)
+      _ => ()
     }
   }
   let mut count = 0

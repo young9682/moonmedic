@@ -30,6 +30,8 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
+      - name: Check incomplete Deployment evidence
+        run: python eval/scripts/check-pod-evidence.py
       - name: Check rollout inputs and policy combinations
         run: python eval/scripts/check-rollout-inputs.py
       - name: Start disposable Kubernetes control plane

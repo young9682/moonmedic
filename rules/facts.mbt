@@ -303,8 +303,7 @@ pub fn QuotaFact::hard_quantity(self : QuotaFact, resource : String) -> String? 
 ///|
 /// Build workload facts by walking Deployment -> ReplicaSet -> Pod count.
 /// `pod_count` is the number of Pods whose ownerReference points at any of
-/// the owned ReplicaSets; 0 with desired > 0 is the "Pod was never created"
-/// signal that the Pod-only pipeline could not express.
+/// the owned ReplicaSets. The count is exact only when pod_count_gaps is empty.
 pub fn WorkloadFacts::from_deployment(
   deployment_raw : Json,
   replicasets : Array[Json],
@@ -313,12 +312,15 @@ pub fn WorkloadFacts::from_deployment(
   pod_count~ : Int32,
   pods_status~ : ListStatus,
   events_status~ : ListStatus,
+  replicasets_status~ : ListStatus = Available,
+  quotas_status~ : ListStatus = Available,
 ) -> WorkloadFacts {
   let mut ns = ""
   let mut name = ""
   let mut desired = 0
   let mut ready = 0
   let mut available = 0
+  let mut reported = 0
   let mut conditions : Array[ConditionFact] = []
   if deployment_raw is Object(fields) {
     if fields.get("metadata") is Some(Object(meta)) {
@@ -334,10 +336,22 @@ pub fn WorkloadFacts::from_deployment(
     if fields.get("status") is Some(Object(status)) {
       ready = int_field(status, "readyReplicas")
       available = int_field(status, "availableReplicas")
+      reported = int_field(status, "replicas")
       conditions = conditions_from_json(Json::object(status))
     }
   }
-  let uid = object_uid(deployment_raw)
+  let uid = object_uid(deployment_raw).filter(fn(uid) { !uid.is_empty() })
+  let gaps : Array[String] = []
+  if uid is None {
+    gaps.push("Deployment 缺少 UID，无法按归属过滤 ReplicaSet")
+  }
+  if !replicasets_status.is_usable() {
+    gaps.push("ReplicaSet 列表: \{replicasets_status.label()}")
+  }
+  if !pods_status.is_usable() {
+    gaps.push("Pods 列表: \{pods_status.label()}")
+  }
+  let mut rs_reported = 0L
   let owned : Array[ReplicaSetFact] = []
   for raw in replicasets {
     let belongs = match uid {
@@ -352,6 +366,9 @@ pub fn WorkloadFacts::from_deployment(
         Some(Object(meta)) => json_sf(meta, "name").unwrap_or("")
         _ => ""
       }
+      if object_uid(raw).filter(fn(uid) { !uid.is_empty() }) is None {
+        gaps.push("ReplicaSet/\{rs_name} 缺少 UID，无法关联 Pod")
+      }
       let mut rs_desired = 0
       if fields.get("spec") is Some(Object(spec)) {
         rs_desired = int_field(spec, "replicas")
@@ -360,6 +377,10 @@ pub fn WorkloadFacts::from_deployment(
       let mut rs_conditions : Array[ConditionFact] = []
       if fields.get("status") is Some(Object(status)) {
         rs_ready = int_field(status, "readyReplicas")
+        rs_reported += rs_ready
+          .max(int_field(status, "replicas"))
+          .max(int_field(status, "availableReplicas"))
+          .to_int64()
         rs_conditions = conditions_from_json(Json::object(status))
       }
       owned.push({
@@ -368,6 +389,18 @@ pub fn WorkloadFacts::from_deployment(
         ready: rs_ready,
         conditions: rs_conditions,
       })
+    }
+  }
+  if gaps.is_empty() {
+    if reported.max(ready).max(available) > pod_count {
+      gaps.push(
+        "观测冲突：Deployment 报告 replicas=\{reported}，readyReplicas=\{ready}，availableReplicas=\{available}，归属列表仅匹配到 \{pod_count} 个 Pod",
+      )
+    }
+    if rs_reported > pod_count.to_int64() {
+      gaps.push(
+        "观测冲突：归属 ReplicaSet 合计报告至少 \{rs_reported} 个副本，归属列表仅匹配到 \{pod_count} 个 Pod",
+      )
     }
   }
   {
@@ -382,8 +415,11 @@ pub fn WorkloadFacts::from_deployment(
     events,
     quotas,
     pod_count,
-    pod_missing: pod_count == 0 && desired > 0,
+    pod_count_gaps: gaps,
+    pod_missing: gaps.is_empty() && pod_count == 0 && desired > 0,
+    replicasets_status,
     pods_status,
+    quotas_status,
     events_status,
   }
 }

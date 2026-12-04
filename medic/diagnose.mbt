@@ -211,6 +211,9 @@ async fn summarize_workload(
   facts : @rules.WorkloadFacts,
   diagnosis : @rules.Diagnosis,
 ) -> @rules.Diagnosis {
+  if !facts.pod_count_gaps.is_empty() {
+    return diagnosis
+  }
   match @llm.summarize_workload(config, facts, diagnosis.findings) {
     Ok(text) => { ..diagnosis, summary: Some(text), }
     Err(message) => {

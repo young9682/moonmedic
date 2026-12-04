@@ -134,8 +134,11 @@ pub(all) struct WorkloadFacts {
   events : Array[EventFact]
   quotas : Array[QuotaFact]
   pod_count : Int32
+  pod_count_gaps : Array[String]
   pod_missing : Bool
+  replicasets_status : ListStatus
   pods_status : ListStatus
+  quotas_status : ListStatus
   events_status : ListStatus
 }
 
@@ -150,6 +153,8 @@ pub fn WorkloadFacts::empty(
   quotas~ : Array[QuotaFact],
   pods_status? : ListStatus,
   events_status? : ListStatus,
+  replicasets_status~ : ListStatus = Empty,
+  quotas_status~ : ListStatus = Empty,
 ) -> WorkloadFacts {
   {
     ns,
@@ -163,7 +168,10 @@ pub fn WorkloadFacts::empty(
     events,
     quotas,
     pod_count: 0,
+    pod_count_gaps: ["Deployment 对象不可用，无法验证 Pod 归属"],
     pod_missing: false,
+    replicasets_status,
+    quotas_status,
     pods_status: match pods_status {
       Some(status) => status
       None => Empty

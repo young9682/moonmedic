@@ -88,9 +88,17 @@ pub fn build_workload_prompt(
   out.push(
     "- spec.replicas: \{facts.desired}, readyReplicas: \{facts.ready}, availableReplicas: \{facts.available}",
   )
-  out.push(
-    "- 归属 ReplicaSet 数: \{facts.replicasets.length()}, 归属 Pod 数: \{facts.pod_count}",
-  )
+  if facts.pod_count_gaps.is_empty() {
+    out.push("- 归属 Pod 数: \{facts.pod_count}")
+  } else {
+    out.push("- 归属 Pod 总数无法确定")
+    if facts.pod_count > 0 {
+      out.push("- 快照中至少观察到 \{facts.pod_count} 个归属 Pod")
+    }
+    for reason in facts.pod_count_gaps {
+      out.push("  - \{reason}")
+    }
+  }
   if facts.pod_missing {
     out.push("- 现象:期望副本 > 0,但归属 Pod 数为 0")
   }
