@@ -314,6 +314,7 @@ pub fn WorkloadFacts::from_deployment(
   events_status~ : ListStatus,
   replicasets_status~ : ListStatus = Available,
   quotas_status~ : ListStatus = Available,
+  ownership_gaps~ : Array[String] = [],
 ) -> WorkloadFacts {
   let mut ns = ""
   let mut name = ""
@@ -341,7 +342,7 @@ pub fn WorkloadFacts::from_deployment(
     }
   }
   let uid = object_uid(deployment_raw).filter(fn(uid) { !uid.is_empty() })
-  let gaps : Array[String] = []
+  let gaps = ownership_gaps.copy()
   if uid is None {
     gaps.push("Deployment 缺少 UID，无法按归属过滤 ReplicaSet")
   }

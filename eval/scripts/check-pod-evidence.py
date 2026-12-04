@@ -112,6 +112,14 @@ def offline():
     case["pods"] = []
     cases.append(("rs-status-conflict", case, "归属 ReplicaSet 合计报告至少 1 个", 0, False))
 
+    for source, label in (("pods", "Pod"), ("replicasets", "ReplicaSet")):
+        case = copy.deepcopy(complete)
+        case["deployment"].pop("status")
+        case["replicasets"][0].pop("status")
+        del case[source][0]["metadata"]["ownerReferences"][0]["uid"]
+        cases.append((f"{source}-owner-uid-and-status-missing", case,
+                      f"{label} 列表有对象的归属 UID 缺失或无效", 0, source == "pods"))
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "review.snapshot.json"
         for name, case, reason, ready, quota in cases:

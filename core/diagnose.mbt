@@ -65,6 +65,18 @@ fn diagnose_workload(
     },
   )
   let pod_count = count_owned_pods(scoped_replicasets, snapshot.pods)
+  let ownership_gaps : Array[String] = []
+  for
+    (label, objects) in [
+      ("ReplicaSet", snapshot.replicasets),
+      ("Pod", snapshot.pods),
+    ] {
+    if objects.iter().any(has_invalid_owner_reference) {
+      ownership_gaps.push(
+        "\{label} 列表有对象的归属 UID 缺失或无效",
+      )
+    }
+  }
   let facts = match snapshot.deployment {
     Some(raw) =>
       @rules.WorkloadFacts::from_deployment(
@@ -73,6 +85,7 @@ fn diagnose_workload(
         events=scoped_events,
         quotas~,
         pod_count~,
+        ownership_gaps~,
         replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
         quotas_status=snapshot.quotas_status,
@@ -214,6 +227,26 @@ fn owned_replicasets(
       (owned, true)
     }
     None => ([], false)
+  }
+}
+
+///|
+/// Ownerless objects can omit ownerReferences. A reference with an invalid
+/// UID leaves the object's ownership unknown, even when status is absent.
+fn has_invalid_owner_reference(raw : Json) -> Bool {
+  guard field(raw, "metadata") is Object(metadata) else { return true }
+  match metadata.get("ownerReferences") {
+    None => false
+    Some(Array(refs)) =>
+      refs
+      .iter()
+      .any(fn(reference) {
+        match field(reference, "uid") {
+          String(uid) => uid.is_empty()
+          _ => true
+        }
+      })
+    _ => true
   }
 }
 

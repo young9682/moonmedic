@@ -141,7 +141,7 @@ pub(all) struct WorkloadFacts {
   events_status : @snapshot.ListStatus
 }
 pub fn WorkloadFacts::empty(ns~ : String, kind~ : String, name~ : String, events~ : Array[EventFact], quotas~ : Array[QuotaFact], pods_status? : @snapshot.ListStatus, events_status? : @snapshot.ListStatus, replicasets_status? : @snapshot.ListStatus, quotas_status? : @snapshot.ListStatus) -> Self
-pub fn WorkloadFacts::from_deployment(@json.Json, Array[@json.Json], events~ : Array[EventFact], quotas~ : Array[QuotaFact], pod_count~ : Int32, pods_status~ : @snapshot.ListStatus, events_status~ : @snapshot.ListStatus, replicasets_status? : @snapshot.ListStatus, quotas_status? : @snapshot.ListStatus) -> Self
+pub fn WorkloadFacts::from_deployment(@json.Json, Array[@json.Json], events~ : Array[EventFact], quotas~ : Array[QuotaFact], pod_count~ : Int32, pods_status~ : @snapshot.ListStatus, events_status~ : @snapshot.ListStatus, replicasets_status? : @snapshot.ListStatus, quotas_status? : @snapshot.ListStatus, ownership_gaps? : Array[String]) -> Self
 
 pub struct WorkloadRule {
   id : String
