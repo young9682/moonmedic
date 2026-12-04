@@ -64,7 +64,7 @@ fn diagnose_workload(
       []
     },
   )
-  let (pod_count, non_terminal_pod_count, duplicate_pod_uids) = count_owned_pods(
+  let (pod_count, non_terminal_pod_count, ownership_gaps) = count_owned_pods(
     scoped_replicasets,
     snapshot.pods,
   )
@@ -72,10 +72,6 @@ fn diagnose_workload(
     has_replica_counts(raw)
   let rs_status_known = !scoped_replicasets.is_empty() &&
     scoped_replicasets.iter().all(has_replica_counts)
-  let ownership_gaps : Array[String] = []
-  for uid in duplicate_pod_uids {
-    ownership_gaps.push("Pod 列表存在重复 UID \{uid}")
-  }
   for
     (label, objects, status_known) in [
       ("ReplicaSet", snapshot.replicasets, deployment_status_known),
@@ -107,8 +103,8 @@ fn diagnose_workload(
         quotas_status=snapshot.quotas_status,
         events_status=snapshot.events_status,
       )
-    None =>
-      @rules.WorkloadFacts::empty(
+    None => {
+      let unavailable = @rules.WorkloadFacts::empty(
         ns=snapshot.ns,
         kind="Deployment",
         name=snapshot.target_name,
@@ -119,6 +115,11 @@ fn diagnose_workload(
         quotas_status=snapshot.quotas_status,
         events_status=snapshot.events_status,
       )
+      for reason in ownership_gaps {
+        unavailable.pod_count_gaps.push(reason)
+      }
+      unavailable
+    }
   }
   let findings = @rules.run_all_workload(facts)
   let notes = clone_notes(snapshot.notes)
@@ -293,8 +294,8 @@ fn has_invalid_owner_reference(raw : Json) -> Bool {
 
 ///|
 /// Count all owned Pod objects for the zero-Pod rule and non-terminal Pods
-/// for estimates based on the Kubernetes `pods` quota. Repeated UIDs are
-/// ambiguous and excluded from both counts, including the observed minimum.
+/// for estimates based on the Kubernetes `pods` quota. Only records with a
+/// unique UID establish an observed minimum. Other records degrade the count.
 fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
@@ -307,21 +308,29 @@ fn count_owned_pods(
     }
   }
   let occurrences : Map[String, Int32] = Map([])
-  let duplicates : Array[String] = []
+  let gaps : Array[String] = []
+  let mut missing_uid_count = 0
   for pod in pods {
-    if @rules.object_uid(pod) is Some(uid) && !uid.is_empty() {
-      let count = occurrences.get(uid).unwrap_or(0) + 1
-      occurrences[uid] = count
-      if count == 2 {
-        duplicates.push(uid)
-      }
+    guard @rules.object_uid(pod) is Some(uid) && !uid.is_empty() else {
+      missing_uid_count = missing_uid_count + 1
+      continue
     }
+    let count = occurrences.get(uid).unwrap_or(0) + 1
+    occurrences[uid] = count
+    if count == 2 {
+      gaps.push("Pod 列表存在重复 UID \{uid}")
+    }
+  }
+  if missing_uid_count > 0 {
+    gaps.push(
+      "Pod 列表有 \{missing_uid_count} 条记录的 metadata.uid 缺失或无效，无法可靠去重",
+    )
   }
   let mut count = 0
   let mut non_terminal_count = 0
   for pod in pods {
-    if @rules.object_uid(pod) is Some(uid) &&
-      occurrences.get(uid).unwrap_or(0) > 1 {
+    guard @rules.object_uid(pod) is Some(uid) &&
+      occurrences.get(uid).unwrap_or(0) == 1 else {
       continue
     }
     let mut owned = false
@@ -339,7 +348,7 @@ fn count_owned_pods(
       }
     }
   }
-  (count, non_terminal_count, duplicates)
+  (count, non_terminal_count, gaps)
 }
 
 ///|

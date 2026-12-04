@@ -62,7 +62,7 @@ def check_degraded(report, reason, *, ready=1):
         ), warning
     for item in result.values():
         assert "hard ≥" not in item["detail"], item
-        assert not any(ref["field_path"] == "owned_pod_count"
+        assert not any(ref["field_path"] in {"owned_pod_count", "owned_non_terminal_pod_count"}
                        for ref in item["evidence_refs"]), item
     assert not report.get("summary"), report
     return evidence
@@ -162,6 +162,22 @@ def offline():
         name = "duplicate-pod-uid-conflicting" if conflicting else "duplicate-pod-uid"
         cases.append((name, case, f"Pod 列表存在重复 UID {uid}", 1, True))
 
+    for shape in ("omitted", "empty", "invalid"):
+        case = copy.deepcopy(complete)
+        unknown = copy.deepcopy(case["pods"][0])
+        if shape == "omitted":
+            del unknown["metadata"]["uid"]
+            case["pods"] = [unknown, copy.deepcopy(unknown)]
+        else:
+            unknown["metadata"]["uid"] = "" if shape == "empty" else 7
+            case["pods"].append(unknown)
+        cases.append((f"pod-uid-{shape}", case, "无法可靠去重", 1, True))
+
+    case = copy.deepcopy(complete)
+    case["deployment"] = None
+    del case["pods"][0]["metadata"]["uid"]
+    cases.append(("pod-uid-without-deployment", case, "无法可靠去重", 0, False))
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "review.snapshot.json"
         for name, case, reason, ready, quota in cases:
@@ -169,14 +185,16 @@ def offline():
             args = ["--snapshot", str(path)]
             result = run_cli(args)
             evidence = check_degraded(result, reason, ready=ready)
-            if name == "duplicate-pod-uid-conflicting":
+            if name in {"duplicate-pod-uid-conflicting", "pod-uid-empty", "pod-uid-invalid"}:
                 assert "至少观察到 1 个归属 Pod" in evidence, evidence
+            if name == "pod-uid-omitted":
+                assert "至少观察到" not in evidence, evidence
             if quota:
                 assert "quota_exceeded" in findings(result), result
             markdown = run_cli(args, markdown=True)
             assert "归属 Pod 总数无法确定" in markdown and reason in markdown, markdown
             assert "[workload_no_pods]" not in markdown and "hard ≥" not in markdown, markdown
-            if name.startswith("duplicate-pod-uid") or name.endswith(
+            if name.startswith(("duplicate-pod-uid", "pod-uid-")) or name.endswith(
                 ("-owner-uid-and-status-missing", "-owner-references-and-status-missing"),
             ):
                 save_evidence(name, case, result, markdown)
