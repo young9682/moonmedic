@@ -4,7 +4,7 @@
 
 ## 0.1.1 重提验收说明
 
-《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.1 更新了副本计数的判定条件，区分完整空列表、读取失败、分页截断和计数冲突。证据不足时，报告保留控制器记录的就绪数，将归属 Pod 总数标为未知，并省略零 Pod 和精确配额缺口结论。我们在全新的 Linux 环境从 Mooncakes 安装 0.1.1，并在 Kubernetes v1.33.1 kind 集群复跑三个场景。同一个 2/2 就绪的 Deployment 分别遇到 ReplicaSet LIST 和 Pod LIST 返回 HTTP 403 时，两次均报告证据不足并保留 2 个就绪副本，未出现零实例误报。配额拒绝导致实际 0 个 Pod 的对照中，CLI 仍正确报告零 Pod 和配额超限。三项对照均通过。[Mooncakes 0.1.1](https://mooncakes.io/docs/young9682/moonmedic@0.1.1) · [验收 CI](https://github.com/young9682/moonmedic/actions/runs/47320213621) · [原始证据](https://github.com/young9682/moonmedic/actions/runs/47320213621/artifacts/15833051785)
+《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.1 更新了副本计数的判定条件，区分完整空列表、读取失败、分页截断和计数冲突。证据不足时，报告保留控制器记录的就绪数，将归属 Pod 总数标为未知，并省略零 Pod 和精确配额缺口结论。我们在全新的 Linux 环境从 Mooncakes 安装 0.1.1，并在 Kubernetes v1.33.1 kind 集群复跑三个场景。同一个 2/2 就绪的 Deployment 分别遇到 ReplicaSet LIST 和 Pod LIST 返回 HTTP 403 时，两次均报告证据不足并保留 2 个就绪副本，未出现零实例误报。配额拒绝导致实际 0 个 Pod 的对照中，CLI 仍正确报告零 Pod 和配额超限。三项对照均通过。[Mooncakes 0.1.1](https://mooncakes.io/docs/young9682/moonmedic@0.1.1) · [验收 CI](https://github.com/young9682/moonmedic/actions/runs/47320213621) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/e51e1a590df830d52a7d83f853118f1e5b6b5195/eval/results/mooncakes-0.1.1-pod-evidence.zip)
 
 ## 从全新检出验证
 
