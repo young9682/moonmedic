@@ -68,15 +68,24 @@ fn diagnose_workload(
     scoped_replicasets,
     snapshot.pods,
   )
+  let deployment_status_known = snapshot.deployment is Some(raw) &&
+    has_replica_counts(raw)
+  let rs_status_known = !scoped_replicasets.is_empty() &&
+    scoped_replicasets.iter().all(has_replica_counts)
   let ownership_gaps : Array[String] = []
   for
-    (label, objects) in [
-      ("ReplicaSet", snapshot.replicasets),
-      ("Pod", snapshot.pods),
+    (label, objects, status_known) in [
+      ("ReplicaSet", snapshot.replicasets, deployment_status_known),
+      ("Pod", snapshot.pods, deployment_status_known || rs_status_known),
     ] {
     if objects.iter().any(has_invalid_owner_reference) {
       ownership_gaps.push(
         "\{label} 列表有对象的归属 UID 缺失或无效",
+      )
+    }
+    if !status_known && objects.iter().any(omits_owner_references) {
+      ownership_gaps.push(
+        "\{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
       )
     }
   }
@@ -235,8 +244,29 @@ fn owned_replicasets(
 }
 
 ///|
-/// Ownerless objects can omit ownerReferences. A reference with an invalid
-/// UID leaves the object's ownership unknown, even when status is absent.
+fn has_replica_counts(raw : Json) -> Bool {
+  let status = field(raw, "status")
+  for key in ["replicas", "readyReplicas", "availableReplicas"] {
+    if field(status, key) is Number(value, ..) &&
+      value >= 0.0 &&
+      value.to_int().to_double() == value {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// An omitted field can also represent a genuine ownerless object. Without
+/// controller counters the snapshot cannot establish an exact owned count.
+fn omits_owner_references(raw : Json) -> Bool {
+  field(raw, "metadata") is Object(metadata) &&
+  metadata.get("ownerReferences") is None
+}
+
+///|
+/// A present reference with an invalid UID leaves ownership unknown even
+/// when controller counters are available.
 fn has_invalid_owner_reference(raw : Json) -> Bool {
   guard field(raw, "metadata") is Object(metadata) else { return true }
   match metadata.get("ownerReferences") {

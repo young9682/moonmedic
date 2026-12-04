@@ -134,6 +134,15 @@ def offline():
         cases.append((f"{source}-owner-uid-and-status-missing", case,
                       f"{label} 列表有对象的归属 UID 缺失或无效", 0, source == "pods"))
 
+    for source, label in (("pods", "Pod"), ("replicasets", "ReplicaSet")):
+        case = copy.deepcopy(complete)
+        case["deployment"].pop("status")
+        case["replicasets"][0].pop("status")
+        del case[source][0]["metadata"]["ownerReferences"]
+        cases.append((f"{source}-owner-references-and-status-missing", case,
+                      f"{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
+                      0, source == "pods"))
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "review.snapshot.json"
         for name, case, reason, ready, quota in cases:
@@ -155,6 +164,18 @@ def offline():
         assert not FORBIDDEN.intersection(result) and "insufficient_evidence" not in result, result
         assert "hard ≥2" in result["quota_exceeded"]["detail"], result
         print("PASS complete-ready")
+
+        standalone = copy.deepcopy(complete["pods"][0])
+        standalone["metadata"].update(name="standalone", uid="standalone")
+        del standalone["metadata"]["ownerReferences"]
+        standalone["status"]["phase"] = "Succeeded"
+        case = copy.deepcopy(complete)
+        case["pods"].append(standalone)
+        path.write_text(json.dumps(case), encoding="utf-8")
+        result = findings(run_cli(["--snapshot", str(path)]))
+        assert "insufficient_evidence" not in result and "workload_no_pods" not in result, result.keys()
+        assert "hard ≥2" in result["quota_exceeded"]["detail"]
+        print("PASS ownerless-pod-with-complete-controller-status")
 
     for name in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
         args = ["--snapshot", str(ROOT / "eval" / "fixtures" / f"{name}.snapshot.json")]
