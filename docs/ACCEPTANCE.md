@@ -2,6 +2,10 @@
 
 仓库提供 Pod 与 Deployment 的只读诊断。Deployment 路径覆盖零 Pod、部分副本、准入拒绝、证据不足和受配额限制的滚动发布。MoonBit 核心生成 Markdown 与 JSON 所需的诊断结果。[申报书](项目申报书.md) · [三分钟演示](DEMO.md)
 
+## 0.1.1 重提验收说明
+
+《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.1 更新了副本计数的判定条件，区分完整空列表、读取失败、分页截断和计数冲突。证据不足时，报告保留控制器记录的就绪数，将归属 Pod 总数标为未知，并省略零 Pod 和精确配额缺口结论。我们在全新的 Linux 环境从 Mooncakes 安装 0.1.1，并在 Kubernetes v1.33.1 kind 集群复跑三个场景。同一个 2/2 就绪的 Deployment 分别遇到 ReplicaSet LIST 和 Pod LIST 返回 HTTP 403 时，两次均报告证据不足并保留 2 个就绪副本，未出现零实例误报。配额拒绝导致实际 0 个 Pod 的对照中，CLI 仍正确报告零 Pod 和配额超限。三项对照均通过。[Mooncakes 0.1.1](https://mooncakes.io/docs/young9682/moonmedic@0.1.1) · [验收 CI](https://github.com/young9682/moonmedic/actions/runs/47320213621) · [原始证据](https://github.com/young9682/moonmedic/actions/runs/47320213621/artifacts/15833051785)
+
 ## 从全新检出验证
 
 在仓库根目录运行，准备 MoonBit、Bash 和 Python 3。先刷新依赖索引。依赖准备完成后，单测和快照回放无需集群或模型端点。
@@ -30,7 +34,7 @@ python -X utf8 eval/scripts/check-rollout-inputs.py
 
 ## 真实集群验证
 
-在 Kubernetes v1.33.1 kind 集群上，完整权限前后都确认同一 Deployment UID 和 2 个就绪 Pod。分别限制 ReplicaSet LIST 和 Pod LIST 后，被限制的请求均返回 HTTP 403，另一份列表仍可读取。两次 CLI 都输出 `insufficient_evidence`、`status.readyReplicas=2` 和「归属 Pod 总数无法确定」。同命名空间内，达到 Pod 配额后创建的对照 Deployment 实际有 0 个 Pod，CLI 输出 `workload_no_pods` 和 `quota_exceeded`。[复验脚本](../eval/scripts/pod-evidence-kind.sh) · [CI 运行](https://github.com/young9682/moonmedic/actions/runs/47316461994) · [原始对象、权限响应及 CLI 报告](https://github.com/young9682/moonmedic/actions/runs/47316461994/artifacts/15831715655)
+手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，将 Mooncakes 安装出的二进制交给 kind 复验脚本。证据包中的 `registry-install.txt` 记录安装版本、源码提交与二进制 SHA-256。完整权限的前后对照核对 Deployment UID、RS 与 Pod 的归属，以及两个 Pod 的 Ready 状态。两份 403 报告保留 `insufficient_evidence` 和 `status.readyReplicas=2`，零 Pod 对照报告 `workload_no_pods` 和 `quota_exceeded`。[0.1.1 源码](https://github.com/young9682/moonmedic/commit/4cc23c9bcd91d204b7457b426264d238bcd4c8df) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
 
 列表续页与 1,000 条上限由本地受控 API 响应验证。短页和空页只要有续页标记就属于截断，刚好 1,000 条且没有续页标记的完整响应可正常计数。部署与列表分次读取，计数矛盾时输出观测差异并提示重新采集。
 
