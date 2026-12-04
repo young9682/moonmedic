@@ -143,19 +143,36 @@ def offline():
                       f"{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
                       0, source == "pods"))
 
+    for conflicting in (False, True):
+        case = copy.deepcopy(complete)
+        repeated = copy.deepcopy(case["pods"][0])
+        uid = repeated["metadata"]["uid"]
+        if conflicting:
+            distinct = copy.deepcopy(repeated)
+            distinct["metadata"].update(name="distinct", uid="distinct")
+            case["pods"].append(distinct)
+            repeated["status"]["phase"] = "Failed"
+        case["pods"].append(repeated)
+        name = "duplicate-pod-uid-conflicting" if conflicting else "duplicate-pod-uid"
+        cases.append((name, case, f"Pod 列表存在重复 UID {uid}", 1, True))
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "review.snapshot.json"
         for name, case, reason, ready, quota in cases:
             path.write_text(json.dumps(case), encoding="utf-8")
             args = ["--snapshot", str(path)]
             result = run_cli(args)
-            check_degraded(result, reason, ready=ready)
+            evidence = check_degraded(result, reason, ready=ready)
+            if name == "duplicate-pod-uid-conflicting":
+                assert "至少观察到 1 个归属 Pod" in evidence, evidence
             if quota:
                 assert "quota_exceeded" in findings(result), result
             markdown = run_cli(args, markdown=True)
             assert "归属 Pod 总数无法确定" in markdown and reason in markdown, markdown
             assert "[workload_no_pods]" not in markdown and "hard ≥" not in markdown, markdown
-            if name.endswith("-owner-uid-and-status-missing"):
+            if name.startswith("duplicate-pod-uid") or name.endswith(
+                ("-owner-uid-and-status-missing", "-owner-references-and-status-missing"),
+            ):
                 save_evidence(name, case, result, markdown)
             print(f"PASS {name}")
 

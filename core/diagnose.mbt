@@ -64,7 +64,7 @@ fn diagnose_workload(
       []
     },
   )
-  let (pod_count, non_terminal_pod_count) = count_owned_pods(
+  let (pod_count, non_terminal_pod_count, duplicate_pod_uids) = count_owned_pods(
     scoped_replicasets,
     snapshot.pods,
   )
@@ -73,6 +73,9 @@ fn diagnose_workload(
   let rs_status_known = !scoped_replicasets.is_empty() &&
     scoped_replicasets.iter().all(has_replica_counts)
   let ownership_gaps : Array[String] = []
+  for uid in duplicate_pod_uids {
+    ownership_gaps.push("Pod 列表存在重复 UID \{uid}")
+  }
   for
     (label, objects, status_known) in [
       ("ReplicaSet", snapshot.replicasets, deployment_status_known),
@@ -286,11 +289,12 @@ fn has_invalid_owner_reference(raw : Json) -> Bool {
 
 ///|
 /// Count all owned Pod objects for the zero-Pod rule and non-terminal Pods
-/// for estimates based on the Kubernetes `pods` quota.
+/// for estimates based on the Kubernetes `pods` quota. Repeated UIDs are
+/// ambiguous and excluded from both counts, including the observed minimum.
 fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
-) -> (Int32, Int32) {
+) -> (Int32, Int32, Array[String]) {
   let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
@@ -298,9 +302,24 @@ fn count_owned_pods(
       _ => ()
     }
   }
+  let occurrences : Map[String, Int32] = Map([])
+  let duplicates : Array[String] = []
+  for pod in pods {
+    if @rules.object_uid(pod) is Some(uid) && !uid.is_empty() {
+      let count = occurrences.get(uid).unwrap_or(0) + 1
+      occurrences[uid] = count
+      if count == 2 {
+        duplicates.push(uid)
+      }
+    }
+  }
   let mut count = 0
   let mut non_terminal_count = 0
   for pod in pods {
+    if @rules.object_uid(pod) is Some(uid) &&
+      occurrences.get(uid).unwrap_or(0) > 1 {
+      continue
+    }
     let mut owned = false
     for uid in uids {
       if @rules.owned_by_uid(pod, uid) {
@@ -316,7 +335,7 @@ fn count_owned_pods(
       }
     }
   }
-  (count, non_terminal_count)
+  (count, non_terminal_count, duplicates)
 }
 
 ///|
