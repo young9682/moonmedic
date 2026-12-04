@@ -31,16 +31,20 @@ async fn get_object_json(
 }
 
 ///|
-/// LIST one collection and unwrap its `items` array.
+/// LIST at most one page and retain the API server's completeness signal.
 async fn list_objects_json(
   target : K8sTarget,
   group~ : String,
   version~ : String,
   resource~ : String,
-) -> Result[Array[Json], String] {
+) -> Result[(Array[Json], @snapshot.ListStatus), String] {
   let config = build_config(target)
   let gvr = @resource.GroupVersionResource(group~, version~, resource~)
-  let path = @resource.collection_path(gvr, @resource.Namespace(target.ns))
+  let collection = @resource.collection_path(
+    gvr,
+    @resource.Namespace(target.ns),
+  )
+  let path = "\{collection}?limit=\{LIST_LIMIT}"
   let body = match get_raw(config, path) {
     Ok(body) => body
     Err(message) => return Err(message)
@@ -48,22 +52,41 @@ async fn list_objects_json(
   let parsed = @json.parse(body) catch {
     _ => return Err("invalid JSON from \{path}")
   }
-  guard parsed is Object(fields) else {
-    return Err("list response from \{path} is not an object")
+  decode_list_page(parsed).map_err(fn(reason) { "\{collection}: \{reason}" })
+}
+
+///|
+fn decode_list_page(
+  raw : Json,
+) -> Result[(Array[Json], @snapshot.ListStatus), String] {
+  guard raw is Object(fields) && fields.get("items") is Some(Array(items)) else {
+    return Err("list response has no items array")
   }
-  match fields.get("items") {
-    Some(Array(items)) =>
-      if items.length() <= LIST_LIMIT {
-        Ok(items)
-      } else {
-        let capped : Array[Json] = []
-        for i in 0..<LIST_LIMIT {
-          capped.push(items[i])
-        }
-        Ok(capped)
+  let has_more = match fields.get("metadata") {
+    None => false
+    Some(Object(meta)) =>
+      match meta.get("continue") {
+        None => false
+        Some(String(token)) => !token.is_empty()
+        _ => return Err("invalid list metadata.continue")
       }
-    _ => Err("list response from \{path} has no items array")
+    _ => return Err("invalid list metadata")
   }
+  let kept : Array[Json] = []
+  for i in 0..<items.length().min(LIST_LIMIT) {
+    guard items[i] is Object(_) else {
+      return Err("list response contains a non-object item")
+    }
+    kept.push(items[i])
+  }
+  let status = if has_more || items.length() > LIST_LIMIT {
+    @snapshot.Truncated(kept.length())
+  } else if kept.is_empty() {
+    @snapshot.Empty
+  } else {
+    @snapshot.Available
+  }
+  Ok((kept, status))
 }
 
 ///|
@@ -90,35 +113,58 @@ pub async fn get_deployment_json(
 
 ///|
 pub async fn list_pods_json(target : K8sTarget) -> Result[Array[Json], String] {
-  list_objects_json(target, group="", version="v1", resource="pods")
+  list_objects_json(target, group="", version="v1", resource="pods").map(fn(
+    page,
+  ) {
+    page.0
+  })
 }
 
 ///|
 pub async fn list_replicasets_json(
   target : K8sTarget,
 ) -> Result[Array[Json], String] {
-  list_objects_json(target, group="apps", version="v1", resource="replicasets")
+  list_objects_json(target, group="apps", version="v1", resource="replicasets").map(fn(
+      page,
+    ) {
+      page.0
+    },
+  )
 }
 
 ///|
 pub async fn list_events_json(
   target : K8sTarget,
 ) -> Result[Array[Json], String] {
-  list_objects_json(target, group="", version="v1", resource="events")
+  list_objects_json(target, group="", version="v1", resource="events").map(fn(
+    page,
+  ) {
+    page.0
+  })
 }
 
 ///|
 pub async fn list_quotas_json(
   target : K8sTarget,
 ) -> Result[Array[Json], String] {
-  list_objects_json(target, group="", version="v1", resource="resourcequotas")
+  list_objects_json(target, group="", version="v1", resource="resourcequotas").map(fn(
+      page,
+    ) {
+      page.0
+    },
+  )
 }
 
 ///|
 pub async fn list_limit_ranges_json(
   target : K8sTarget,
 ) -> Result[Array[Json], String] {
-  list_objects_json(target, group="", version="v1", resource="limitranges")
+  list_objects_json(target, group="", version="v1", resource="limitranges").map(fn(
+      page,
+    ) {
+      page.0
+    },
+  )
 }
 
 ///|
@@ -138,9 +184,8 @@ pub async fn pod_snapshot(
     }
   }
   let (events, events_status) = collect_list(
-    list_events_json(target),
+    list_objects_json(target, group="", version="v1", resource="events"),
     "事件",
-    LIST_LIMIT,
     notes,
   )
   let logs = match pod {
@@ -174,21 +219,17 @@ pub async fn pod_snapshot(
 /// Unavailable(reason) — never an empty array — and truncation is recorded
 /// on the status instead of being lost in notes.
 fn collect_list(
-  result : Result[Array[Json], String],
+  result : Result[(Array[Json], @snapshot.ListStatus), String],
   source_label : String,
-  list_limit : Int32,
   notes : Array[String],
 ) -> (Array[Json], @snapshot.ListStatus) {
   match result {
-    Ok(items) =>
-      if items.length() >= list_limit {
-        notes.push("\{source_label} 列表已截断至 \{list_limit} 条")
-        (items, Truncated(items.length()))
-      } else if items.is_empty() {
-        (items, Empty)
-      } else {
-        (items, Available)
+    Ok((items, status)) => {
+      if status is Truncated(seen) {
+        notes.push("\{source_label} 列表不完整，已保留 \{seen} 条")
       }
+      (items, status)
+    }
     Err(message) => {
       notes.push("\{source_label} 读取失败:\{message}")
       ([], Unavailable(message))
@@ -209,33 +250,33 @@ pub async fn workload_snapshot(
   }
   let notes : Array[String] = []
   let (replicasets, replicasets_status) = collect_list(
-    list_replicasets_json(target),
+    list_objects_json(
+      target,
+      group="apps",
+      version="v1",
+      resource="replicasets",
+    ),
     "ReplicaSet",
-    LIST_LIMIT,
     notes,
   )
   let (pods, pods_status) = collect_list(
-    list_pods_json(target),
+    list_objects_json(target, group="", version="v1", resource="pods"),
     "Pod",
-    LIST_LIMIT,
     notes,
   )
   let (events, events_status) = collect_list(
-    list_events_json(target),
+    list_objects_json(target, group="", version="v1", resource="events"),
     "事件",
-    LIST_LIMIT,
     notes,
   )
   let (quotas, quotas_status) = collect_list(
-    list_quotas_json(target),
+    list_objects_json(target, group="", version="v1", resource="resourcequotas"),
     "ResourceQuota",
-    LIST_LIMIT,
     notes,
   )
   let (limit_ranges, limit_ranges_status) = collect_list(
-    list_limit_ranges_json(target),
+    list_objects_json(target, group="", version="v1", resource="limitranges"),
     "LimitRange",
-    LIST_LIMIT,
     notes,
   )
   let base = @snapshot.ClusterSnapshot::empty(

@@ -95,17 +95,36 @@ fn list_status_to_json(status : ListStatus) -> Json {
 }
 
 ///|
-/// Read one source status from the data_status map. Absent labels default by
-/// array shape; unknown labels degrade to Unavailable (never to usable).
-fn list_status_field(
-  map : Map[String, Json],
+/// A legacy snapshot can omit data_status for a list it actually includes.
+/// An absent or invalid collection cannot establish that it was empty.
+fn decode_list(
+  fields : Map[String, Json],
   key : String,
-  items : Array[Json],
-) -> ListStatus {
-  match map.get(key) {
-    Some(value) => list_status_from_json(value)
-    _ => if items.is_empty() { Empty } else { Available }
+  status_map : Json?,
+) -> (Array[Json], ListStatus) {
+  let declared = match status_map {
+    Some(Object(map)) => map.get(key).map(list_status_from_json)
+    Some(_) => Some(Unavailable("data_status must be an object"))
+    None => None
   }
+  guard fields.get(key) is Some(Array(items)) else {
+    match declared {
+      Some(status) if !status.is_usable() => return ([], status)
+      _ => return ([], Unavailable("snapshot.\{key} must be an array"))
+    }
+  }
+  for item in items {
+    if !(item is Object(_)) {
+      return (items, Unavailable("snapshot.\{key} contains a non-object item"))
+    }
+  }
+  let status = match declared {
+    Some(Empty) if !items.is_empty() =>
+      Unavailable("snapshot.\{key} is nonempty but data_status declares empty")
+    Some(status) => status
+    None => if items.is_empty() { Empty } else { Available }
+  }
+  (items, status)
 }
 
 ///|
@@ -184,17 +203,16 @@ pub fn ClusterSnapshot::from_json(
     Some(value) if !value.is_empty() => value
     _ => return Err("snapshot.target_name is required")
   }
-  let replicasets = array_field(fields, "replicasets")
-  let pods = array_field(fields, "pods")
-  let events = array_field(fields, "events")
-  let quotas = array_field(fields, "quotas")
-  let limit_ranges = array_field(fields, "limit_ranges")
-  // data_status makes Unavailable/Truncated explicit in fixtures; a fixture
-  // without it defaults by array shape (deliberate empty = Empty).
-  let status_map : Map[String, Json] = match fields.get("data_status") {
-    Some(Object(map)) => map
-    _ => Map([])
-  }
+  let status_map = fields.get("data_status")
+  let (replicasets, replicasets_status) = decode_list(
+    fields, "replicasets", status_map,
+  )
+  let (pods, pods_status) = decode_list(fields, "pods", status_map)
+  let (events, events_status) = decode_list(fields, "events", status_map)
+  let (quotas, quotas_status) = decode_list(fields, "quotas", status_map)
+  let (limit_ranges, limit_ranges_status) = decode_list(
+    fields, "limit_ranges", status_map,
+  )
   Ok({
     ns,
     target_kind,
@@ -206,15 +224,11 @@ pub fn ClusterSnapshot::from_json(
     events,
     quotas,
     limit_ranges,
-    replicasets_status: list_status_field(
-      status_map, "replicasets", replicasets,
-    ),
-    pods_status: list_status_field(status_map, "pods", pods),
-    events_status: list_status_field(status_map, "events", events),
-    quotas_status: list_status_field(status_map, "quotas", quotas),
-    limit_ranges_status: list_status_field(
-      status_map, "limit_ranges", limit_ranges,
-    ),
+    replicasets_status,
+    pods_status,
+    events_status,
+    quotas_status,
+    limit_ranges_status,
     logs: string_field(fields, "logs"),
     notes: string_array_field(fields, "notes"),
   })
@@ -275,15 +289,6 @@ fn object_field(fields : Map[String, Json], key : String) -> Json? {
   match fields.get(key) {
     Some(Object(_)) => fields.get(key)
     _ => None
-  }
-}
-
-///|
-/// Read an array field; missing/non-array degrade to an empty array.
-fn array_field(fields : Map[String, Json], key : String) -> Array[Json] {
-  match fields.get(key) {
-    Some(Array(items)) => items
-    _ => []
   }
 }
 

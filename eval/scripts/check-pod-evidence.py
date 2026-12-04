@@ -1,14 +1,18 @@
 """Replay review regressions through both CLI report formats."""
 
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FORBIDDEN = {"workload_no_pods", "rollout_blocked", "rollout_reachable"}
+FORBIDDEN = {"workload_no_pods", "rollout_blocked", "rollout_reachable", "rollout_release_required"}
 
 
 def fixture(name):
@@ -79,6 +83,35 @@ def offline():
     case["data_status"]["pods"] = {"state": "truncated", "seen": 1}
     cases.append(("partial-with-quota-rejection", case, "至少观察到 1 个", 1, True))
 
+    for key in ("pods", "replicasets"):
+        for shape in ("omitted", "null", "object"):
+            case = copy.deepcopy(complete)
+            if shape == "omitted":
+                del case[key]
+            else:
+                case[key] = None if shape == "null" else {}
+            cases.append((f"{key}-{shape}", case, f"snapshot.{key} must be an array", 1, False))
+    case = copy.deepcopy(complete)
+    case["replicasets"] = [None]
+    cases.append(("invalid-item", case, "contains a non-object item", 1, False))
+
+    case = copy.deepcopy(complete)
+    case["data_status"] = None
+    cases.append(("invalid-status-map", case, "data_status must be an object", 1, True))
+
+    case = copy.deepcopy(complete)
+    case["data_status"]["pods"] = "empty"
+    cases.append(("contradictory-status", case, "nonempty but data_status declares empty", 1, True))
+
+    case = copy.deepcopy(complete)
+    del case["replicasets"][0]["metadata"]["uid"]
+    cases.append(("rs-uid-missing", case, "缺少 UID", 1, False))
+
+    case = copy.deepcopy(complete)
+    case["deployment"]["status"] = {}
+    case["pods"] = []
+    cases.append(("rs-status-conflict", case, "归属 ReplicaSet 合计报告至少 1 个", 0, False))
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "review.snapshot.json"
         for name, case, reason, ready, quota in cases:
@@ -106,6 +139,88 @@ def offline():
         assert "insufficient_evidence" not in ids, ids
         print(f"PASS {name}")
 
+    scaled_to_zero = fixture("e01-quota-zero-pods")
+    scaled_to_zero["deployment"]["spec"]["replicas"] = 0
+    scaled_to_zero.pop("data_status")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "scaled-to-zero.json"
+        path.write_text(json.dumps(scaled_to_zero), encoding="utf-8")
+        ids = findings(run_cli(["--snapshot", str(path)]))
+        assert not FORBIDDEN.intersection(ids) and "insufficient_evidence" not in ids, ids
+        print("PASS intentionally-scaled-to-zero")
+
+
+def api_pages():
+    snapshot = known_ready_snapshot()
+    filler = {
+        "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"uid": "foreign-dep"}]}
+    }
+
+    class ApiHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.server.summary_requests += 1
+            self.send_error(500)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            key = url.path.rsplit("/", 1)[-1]
+            if key == snapshot["target_name"]:
+                self.send_json(snapshot["deployment"])
+                return
+            assert parse_qs(url.query) == {"limit": ["1000"]}, url
+            if key == "replicasets":
+                self.send_json(self.server.rs_page)
+                return
+            keys = {"resourcequotas": "quotas", "limitranges": "limit_ranges"}
+            self.send_json({"metadata": {}, "items": snapshot[keys.get(key, key)]})
+
+        def send_json(self, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler) as server:
+        server.summary_requests = 0
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("MOONMEDIC_LLM_", "MOONMEDIC_TOKEN", "MOONMEDIC_CA_FILE"))}
+            env["MOONMEDIC_SERVER"] = f"http://127.0.0.1:{server.server_port}"
+            args = ["--deployment", snapshot["ns"], snapshot["target_name"]]
+            cases = [
+                ("exact-cap", [*snapshot["replicasets"], *[filler] * 999], "", None),
+                ("server-ignored-cap", [filler] * 1000 + snapshot["replicasets"], "", "truncated(seen=1000)"),
+                ("short-page", [filler], "opaque-token", "truncated(seen=1)"),
+                ("empty-page", [], "opaque-token", "truncated(seen=0)"),
+                ("invalid-continuation", [], 42, "invalid list metadata.continue"),
+            ]
+            for name, items, continuation, reason in cases:
+                server.rs_page = {"metadata": {"continue": continuation}, "items": items}
+                result = run_cli(args, env=env)
+                if reason is None:
+                    ids = findings(result)
+                    assert "insufficient_evidence" not in ids and not FORBIDDEN.intersection(ids), ids
+                else:
+                    check_degraded(result, reason)
+                print(f"PASS api-{name}")
+            env["MOONMEDIC_LLM_BASE_URL"] = env["MOONMEDIC_SERVER"] + "/v1"
+            env["MOONMEDIC_LLM_MODEL"] = "test-narrator"
+            server.rs_page = {"metadata": {"continue": "opaque-token"}, "items": []}
+            check_degraded(run_cli(args, env=env), "truncated(seen=0)")
+            assert server.summary_requests == 0
+            print("PASS incomplete-evidence-skips-llm")
+        finally:
+            server.shutdown()
+            thread.join()
+
 
 if __name__ == "__main__":
     offline()
+    api_pages()
