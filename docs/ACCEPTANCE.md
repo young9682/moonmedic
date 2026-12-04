@@ -2,9 +2,11 @@
 
 仓库提供 Pod 与 Deployment 的只读诊断。Deployment 路径覆盖零 Pod、部分副本、准入拒绝、证据不足和受配额限制的滚动发布。MoonBit 核心生成 Markdown 与 JSON 所需的诊断结果。[申报书](项目申报书.md) · [三分钟演示](DEMO.md)
 
-## 0.1.1 重提验收说明
+## 0.1.2 重提验收说明
 
-《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.1 更新了副本计数的判定条件，区分完整空列表、读取失败、分页截断和计数冲突。证据不足时，报告保留控制器记录的就绪数，将归属 Pod 总数标为未知，并省略零 Pod 和精确配额缺口结论。我们在全新的 Linux 环境从 Mooncakes 安装 0.1.1，并在 Kubernetes v1.33.1 kind 集群复跑三个场景。同一个 2/2 就绪的 Deployment 分别遇到 ReplicaSet LIST 和 Pod LIST 返回 HTTP 403 时，两次均报告证据不足并保留 2 个就绪副本，未出现零实例误报。配额拒绝导致实际 0 个 Pod 的对照中，CLI 仍正确报告零 Pod 和配额超限。三项对照均通过。[Mooncakes 0.1.1](https://mooncakes.io/docs/young9682/moonmedic@0.1.1) · [验收 CI](https://github.com/young9682/moonmedic/actions/runs/47320213621) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/e51e1a590df830d52a7d83f853118f1e5b6b5195/eval/results/mooncakes-0.1.1-pod-evidence.zip)
+《moonmedic》上次未通过正式验收，是因为监测信息缺失或截断时，工具可能把仍有就绪副本的 Deployment 误报为零实例。0.1.2 继续处理对象内部的证据缺失。Pod 或 ReplicaSet 的归属 UID 缺失或无效，即使控制器状态也缺失，仍会报告证据不足。Pod 配额缺口按归属的非终态 Pod 数估算，保留归属 Pod 对象总数供核对。
+
+在全新的 Linux 环境从 Mooncakes 安装 0.1.2 后，同一二进制通过了 Kubernetes v1.33.1 kind 集群复验和 29 项离线及受控 API 检查。实际零 Pod 的对照仍报告零 Pod 和配额超限。ReplicaSet LIST 和 Pod LIST 分别返回 HTTP 403 时，两次都保留控制器报告的 2 个就绪副本，并将归属总数标为未知。离线回放中，两种归属 UID 与控制器状态同时缺失的输入都输出证据不足。加入 Failed 或 Succeeded Pod 的两个对照均准确给出 `hard ≥2`。[Mooncakes 0.1.2](https://mooncakes.io/docs/young9682/moonmedic@0.1.2) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/47332492049) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/f5d9c334e169fcf5f9c7fb4225270c6ccf24c5bc/eval/results/mooncakes-0.1.2-pod-evidence.zip)
 
 ## 从全新检出验证
 
@@ -34,7 +36,7 @@ python -X utf8 eval/scripts/check-rollout-inputs.py
 
 ## 真实集群验证
 
-手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，将 Mooncakes 安装出的二进制交给 kind 复验脚本。证据包中的 `registry-install.txt` 记录安装版本、源码提交与二进制 SHA-256。完整权限的前后对照核对 Deployment UID、RS 与 Pod 的归属，以及两个 Pod 的 Ready 状态。两份 403 报告保留 `insufficient_evidence` 和 `status.readyReplicas=2`，零 Pod 对照报告 `workload_no_pods` 和 `quota_exceeded`。[0.1.1 源码](https://github.com/young9682/moonmedic/commit/4cc23c9bcd91d204b7457b426264d238bcd4c8df) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
+手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，用 Mooncakes 安装出的二进制执行 CLI 回归和 kind 脚本。`registry-install.txt` 记录安装版本、源码提交和二进制 SHA-256。`offline-checks.txt` 记录回归结果，`offline/` 保存四个新增反例的输入及 JSON、Markdown 输出。公开 ZIP 也保留真实集群的 Deployment、RS、Pod、配额和原始 HTTP 403 响应。[0.1.2 源码](https://github.com/young9682/moonmedic/commit/f2b60cc243a0452857c5c22e7bd24300c4150718) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
 
 列表续页与 1,000 条上限由本地受控 API 响应验证。短页和空页只要有续页标记就属于截断，刚好 1,000 条且没有续页标记的完整响应可正常计数。部署与列表分次读取，计数矛盾时输出观测差异并提示重新采集。
 
