@@ -68,8 +68,13 @@ start_proxy() {
   return 1
 }
 unset MOONMEDIC_TOKEN MOONMEDIC_CA_FILE MOONMEDIC_LLM_BASE_URL MOONMEDIC_LLM_MODEL
+cli=(moon run cmd/main --)
+if [[ -n ${MOONMEDIC_BIN:-} ]]; then
+  test -x "$MOONMEDIC_BIN"
+  cli=("$MOONMEDIC_BIN")
+fi
 diagnose() {
-  moon run cmd/main -- --deployment "$ns" "$1" --json
+  "${cli[@]}" --deployment "$ns" "$1" --json
 }
 assert_healthy() {
   jq -e '(.findings | length) == 0 and .target_kind == "Deployment" and .phase == "Deployment"' "$1" >/dev/null
@@ -101,7 +106,7 @@ for denied in replicasets pods; do
       any(.evidence_refs[]; .field_path == ("data_status." + $denied) and (.observed_value | contains("HTTP 403"))) and
       any(.evidence_refs[]; .field_path == "status.readyReplicas" and .observed_value == "2"))
   ' "$out/without-$denied-diagnosis.json" >/dev/null
-  moon run cmd/main -- --deployment "$ns" healthy >"$out/without-$denied-report.md"
+  "${cli[@]}" --deployment "$ns" healthy >"$out/without-$denied-report.md"
   grep -Fq '归属 Pod 总数无法确定' "$out/without-$denied-report.md"
   ! grep -Fq '[workload_no_pods]' "$out/without-$denied-report.md" || exit 1
   stop_proxy

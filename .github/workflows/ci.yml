@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -16,6 +17,23 @@ jobs:
         run: echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: moon update (refresh registry index)
         run: moon update
+      - name: Install the released CLI from Mooncakes in a fresh consumer
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$GITHUB_WORKSPACE/moon.mod")
+          test -n "$version"
+          consumer=$(mktemp -d "$RUNNER_TEMP/moonmedic-consumer.XXXXXX")
+          evidence="$RUNNER_TEMP/pod-evidence"
+          mkdir -p "$consumer/bin" "$evidence"
+          cd "$consumer"
+          package="young9682/moonmedic/cmd/main@$version"
+          printf 'source_revision=%s\npackage=%s\n' "$GITHUB_SHA" "$package" >"$evidence/registry-install.txt"
+          moon version >>"$evidence/registry-install.txt"
+          moon install "$package" --bin "$consumer/bin" 2>&1 | tee -a "$evidence/registry-install.txt"
+          test -x "$consumer/bin/main"
+          (cd "$consumer/bin" && sha256sum main) >>"$evidence/registry-install.txt"
+          printf 'MOONMEDIC_BIN=%s\n' "$consumer/bin/main" >>"$GITHUB_ENV"
       - name: moon fmt --check
         run: moon fmt --check
       - name: moon check
