@@ -150,6 +150,16 @@ def offline():
             cases.append((name, case, f"{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用",
                           0, source == "pods"))
 
+            # A zero counter can be stale even though the Pod is still Ready.
+            case = copy.deepcopy(case)
+            case["deployment"]["status"] = {"replicas": 0}
+            if source == "replicasets":
+                case["replicasets"][0]["status"] = complete["replicasets"][0]["status"]
+            else:
+                case["replicasets"][0]["status"] = {"replicas": 0}
+            cases.append((f"{source}-{shape}-owner-zero-counter", case,
+                          f"{label} 列表有对象缺少 ownerReferences", 0, source == "pods"))
+
     for conflicting in (False, True):
         case = copy.deepcopy(complete)
         repeated = copy.deepcopy(case["pods"][0])
@@ -196,7 +206,7 @@ def offline():
             assert "归属 Pod 总数无法确定" in markdown and reason in markdown, markdown
             assert "[workload_no_pods]" not in markdown and "hard ≥" not in markdown, markdown
             if name.startswith(("duplicate-pod-uid", "pod-uid-")) or name.endswith(
-                ("-owner-uid-and-status-missing", "-owner-references-and-status-missing"),
+                ("-owner-uid-and-status-missing", "-owner-references-and-status-missing", "-owner-zero-counter"),
             ):
                 save_evidence(name, case, result, markdown)
             print(f"PASS {name}")

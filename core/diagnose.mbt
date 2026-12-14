@@ -82,9 +82,16 @@ fn diagnose_workload(
         "\{label} 列表有对象的归属 UID 缺失或无效",
       )
     }
-    if !status_known && objects.iter().any(lacks_owner_references) {
+    // A zero controller count cannot rule out a broken ownership chain.
+    if (!status_known || pod_count == 0) &&
+      objects.iter().any(lacks_owner_references) {
+      let reason = if status_known {
+        "未匹配到归属 Pod，无法排除归属信息缺失"
+      } else {
+        "控制器副本计数不可用"
+      }
       ownership_gaps.push(
-        "\{label} 列表有对象缺少 ownerReferences，且控制器副本计数不可用（归属字段省略或为空数组）",
+        "\{label} 列表有对象缺少 ownerReferences，且\{reason}（归属字段省略或为空数组）",
       )
     }
   }
@@ -262,7 +269,7 @@ fn has_replica_counts(raw : Json) -> Bool {
 
 ///|
 /// An omitted or empty field can represent a genuine ownerless object.
-/// Without controller counters it cannot establish an exact owned count.
+/// Missing ownership cannot establish zero Pods, even with zero counters.
 fn lacks_owner_references(raw : Json) -> Bool {
   guard field(raw, "metadata") is Object(metadata) else { return false }
   match metadata.get("ownerReferences") {
