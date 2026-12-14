@@ -106,7 +106,7 @@ async fn main {
     } else {
       println(@report.render_markdown(diagnosis))
     }
-    // A denied Deployment GET prevents diagnosis of the target itself.
+    // A failed Deployment GET prevents diagnosis of the target itself.
     if diagnosis.target_kind == "Deployment" &&
       diagnosis.phase == "Unknown" &&
       diagnosis.findings

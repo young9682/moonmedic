@@ -303,8 +303,11 @@ def api_pages():
             if key == snapshot["target_name"]:
                 if "/pods/" in url.path:
                     self.send_json({"kind": "Status", "reason": "NotFound", "code": 404}, status=404)
-                elif self.server.deny_deployment:
-                    self.send_json({"kind": "Status", "reason": "Forbidden", "code": 403}, status=403)
+                elif self.server.deployment_status is None:
+                    self.close_connection = True
+                elif self.server.deployment_status != 200:
+                    status = self.server.deployment_status
+                    self.send_json({"kind": "Status", "code": status}, status=status)
                 else:
                     self.send_json(snapshot["deployment"])
                 return
@@ -328,7 +331,7 @@ def api_pages():
 
     with ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler) as server:
         server.summary_requests = 0
-        server.deny_deployment = False
+        server.deployment_status = 200
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -359,21 +362,23 @@ def api_pages():
             assert server.summary_requests == 0
             print("PASS incomplete-evidence-skips-llm")
 
-            server.deny_deployment = True
-            for mode, cli_args in (("explicit", args), ("fallback", args[1:])):
-                report = run_cli(cli_args, env=env, exit_code=1)
-                assert report["target_kind"] == "Deployment" and report["phase"] == "Unknown", report
-                result = findings(report)
-                assert set(result) == {"insufficient_evidence"}, result
-                warning = result["insufficient_evidence"]
-                assert warning["layer"] == "insufficient", warning
-                assert any(ref["resource_kind"] == "Deployment" and ref["field_path"] == "GET"
-                           and "HTTP 403" in ref["observed_value"] for ref in warning["evidence_refs"]), warning
-                assert not report.get("summary")
-                markdown = run_cli(cli_args, env=env, exit_code=1, markdown=True)
-                assert "[insufficient_evidence]" in markdown and "HTTP 403" in markdown, markdown
-                assert server.summary_requests == 0
-                print(f"PASS deployment-get-403-{mode}")
+            for status in (401, 403, 404, 503, None):
+                server.deployment_status = status
+                reason = f"HTTP {status}" if status else "集群请求失败"
+                for mode, cli_args in (("explicit", args), ("fallback", args[1:])):
+                    report = run_cli(cli_args, env=env, exit_code=1)
+                    assert report["target_kind"] == "Deployment" and report["phase"] == "Unknown", report
+                    assert [f["rule_id"] for f in report["findings"]] == ["insufficient_evidence"], report
+                    warning = report["findings"][0]
+                    assert warning["layer"] == "insufficient", warning
+                    assert any(ref["resource_kind"] == "Deployment" and ref["field_path"] == "GET"
+                               and ref["object_name"] == snapshot["target_name"]
+                               and reason in ref["observed_value"] for ref in warning["evidence_refs"]), warning
+                    assert not report.get("summary")
+                    markdown = run_cli(cli_args, env=env, exit_code=1, markdown=True)
+                    assert "[insufficient_evidence]" in markdown and reason in markdown, markdown
+                    assert server.summary_requests == 0
+                    print(f"PASS deployment-get-{status or 'disconnect'}-{mode}")
         finally:
             server.shutdown()
             thread.join()
