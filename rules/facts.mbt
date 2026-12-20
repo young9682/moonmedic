@@ -332,19 +332,14 @@ pub fn WorkloadFacts::from_deployment(
       ns = json_sf(meta, "namespace").unwrap_or("")
       name = json_sf(meta, "name").unwrap_or("")
     }
-    if fields.get("spec") is Some(Object(spec)) {
-      desired = match spec.get("replicas") {
-        Some(Number(value, ..)) => value.to_int()
-        _ => 1
-      }
+    let counts = read_replica_counts(fields, "Deployment", name, counters, gaps)
+    if fields.get("spec") is Some(Object(_)) {
+      desired = counts.get("spec.replicas").unwrap_or(1)
     }
+    ready = counts.get("status.readyReplicas").unwrap_or(0)
+    available = counts.get("status.availableReplicas").unwrap_or(0)
+    reported = replica_lower_bound(counts)
     if fields.get("status") is Some(Object(status)) {
-      let counts = read_replica_status(
-        status, "Deployment", name, counters, gaps,
-      )
-      ready = counts.get("readyReplicas").unwrap_or(0)
-      available = counts.get("availableReplicas").unwrap_or(0)
-      reported = replica_lower_bound(counts)
       conditions = conditions_from_json(Json::object(status))
     }
   }
@@ -376,24 +371,18 @@ pub fn WorkloadFacts::from_deployment(
       if object_uid(raw).filter(fn(uid) { !uid.is_empty() }) is None {
         gaps.push("ReplicaSet/\{rs_name} 缺少 UID，无法关联 Pod")
       }
-      let mut rs_desired = 0
-      if fields.get("spec") is Some(Object(spec)) {
-        rs_desired = int_field(spec, "replicas")
-      }
-      let mut rs_ready = 0
+      let counts = read_replica_counts(
+        fields, "ReplicaSet", rs_name, counters, gaps,
+      )
+      rs_reported += replica_lower_bound(counts).to_int64()
       let mut rs_conditions : Array[ConditionFact] = []
       if fields.get("status") is Some(Object(status)) {
-        let counts = read_replica_status(
-          status, "ReplicaSet", rs_name, counters, gaps,
-        )
-        rs_ready = counts.get("readyReplicas").unwrap_or(0)
-        rs_reported += replica_lower_bound(counts).to_int64()
         rs_conditions = conditions_from_json(Json::object(status))
       }
       owned.push({
         name: rs_name,
-        desired: rs_desired,
-        ready: rs_ready,
+        desired: counts.get("spec.replicas").unwrap_or(0),
+        ready: counts.get("status.readyReplicas").unwrap_or(0),
         conditions: rs_conditions,
       })
     }
@@ -437,15 +426,17 @@ pub fn WorkloadFacts::from_deployment(
 /// Counts overlap within one controller. Sum lower bounds across owned RS.
 fn replica_lower_bound(counts : Map[String, Int32]) -> Int32 {
   let mut bound = 0
-  for _, value in counts {
-    bound = bound.max(value)
+  for key, value in counts {
+    if key != "spec.replicas" {
+      bound = bound.max(value)
+    }
   }
   bound
 }
 
 ///|
-fn read_replica_status(
-  status : Map[String, Json],
+fn read_replica_counts(
+  fields : Map[String, Json],
   kind : String,
   name : String,
   counters : Array[Evidence],
@@ -457,36 +448,40 @@ fn read_replica_status(
   } else {
     "fullyLabeledReplicas"
   }
-  for key in ["replicas", "readyReplicas", "availableReplicas", extra] {
-    guard status.get(key) is Some(raw) else { continue }
-    guard raw is Number(value, ..) &&
-      value >= 0.0 &&
-      value <= 2147483647.0 &&
-      value.to_int().to_double() == value else {
-      gaps.push("\{kind}/\{name} status.\{key} 不是有效的非负整数")
+  for
+    (section, keys) in [
+      ("spec", ["replicas"]),
+      ("status", ["replicas", "readyReplicas", "availableReplicas", extra]),
+    ] {
+    guard fields.get(section) is Some(container) else { continue }
+    guard container is Object(values) else {
+      gaps.push("\{kind}/\{name} \{section} 格式无效")
       continue
     }
-    counts[key] = value.to_int()
-    counters.push(
-      evidence_ref(
-        source=if kind == "Deployment" { "deployment" } else { "replicaset" },
-        resource_kind=kind,
-        object_name=name,
-        field_path="status." + key,
-        observed_value=value.to_int().to_string(),
-      ),
-    )
+    for key in keys {
+      guard values.get(key) is Some(raw) else { continue }
+      let path = section + "." + key
+      guard raw is Number(value, ..) &&
+        value >= 0.0 &&
+        value <= 2147483647.0 &&
+        value.to_int().to_double() == value else {
+        gaps.push("\{kind}/\{name} \{path} 不是有效的非负整数")
+        continue
+      }
+      let count = value.to_int()
+      counts[path] = count
+      counters.push(
+        evidence_ref(
+          source=if kind == "Deployment" { "deployment" } else { "replicaset" },
+          resource_kind=kind,
+          object_name=name,
+          field_path=path,
+          observed_value=count.to_string(),
+        ),
+      )
+    }
   }
   counts
-}
-
-///|
-/// Read an integer field, defaulting to 0.
-fn int_field(fields : Map[String, Json], key : String) -> Int32 {
-  match fields.get(key) {
-    Some(Number(value, ..)) => value.to_int()
-    _ => 0
-  }
 }
 
 ///|

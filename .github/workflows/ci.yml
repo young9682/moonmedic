@@ -48,7 +48,7 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check incomplete Deployment evidence
+      - name: Check Deployment evidence, replica count combinations and missing fields
         run: |
           set -euo pipefail
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then

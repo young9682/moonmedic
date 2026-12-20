@@ -287,6 +287,34 @@ def replica_counters():
                     print(f"PASS {name}")
 
 
+def counter_provenance():
+    # E01 has a verified empty Pod list. Only an explicit zero is an observation.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "counter.json"
+        args = ["--snapshot", str(path)]
+        for name, value in (("missing", None), ("zero", 0), ("null", None), ("negative", -1),
+                            ("fraction", 0.5), ("string", "2"), ("overflow", 2147483648)):
+            case = fixture("e01-quota-zero-pods")
+            if name != "missing":
+                case["deployment"]["status"]["readyReplicas"] = value
+            path.write_text(json.dumps(case), encoding="utf-8")
+            report = run_cli(args)
+            markdown = run_cli(args, markdown=True)
+            result = findings(report)
+            refs = [ref for item in result.values() for ref in item["evidence_refs"]
+                    if ref["field_path"] == "status.readyReplicas"]
+            if name in ("missing", "zero"):
+                assert "workload_no_pods" in result and "insufficient_evidence" not in result, result
+            else:
+                check_degraded(report, "status.readyReplicas", ready=0)
+            assert [ref["observed_value"] for ref in refs] == (["0"] if name == "zero" else []), refs
+            assert ("status.readyReplicas = 0" in markdown) == (name == "zero"), markdown
+            assert "ready=0" not in markdown, markdown
+            label = f"counter-{name}"
+            save_evidence(label, case, report, markdown)
+            print(f"PASS {label}")
+
+
 def terminal_quota():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "terminal-pod.snapshot.json"
@@ -424,5 +452,6 @@ def api_pages():
 if __name__ == "__main__":
     offline()
     replica_counters()
+    counter_provenance()
     terminal_quota()
     api_pages()

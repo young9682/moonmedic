@@ -512,15 +512,12 @@ fn rule_quota_exceeded(facts : WorkloadFacts) -> Finding? {
     "拒绝记录识别出配额超限，当前快照没有可佐证的同名配额资源数值。"
   }
   if recommendations.length() > 0 {
-    refs.push(
-      evidence_ref(
-        source="deployment",
-        resource_kind="Deployment",
-        object_name=facts.name,
-        field_path="spec.replicas",
-        observed_value="\{facts.desired}",
-      ),
-    )
+    for counter in facts.replica_evidence {
+      if counter.resource_kind == "Deployment" &&
+        counter.field_path == "spec.replicas" {
+        refs.push(counter)
+      }
+    }
     refs.push(
       evidence_ref(
         source="snapshot",
@@ -628,7 +625,6 @@ fn rule_replicaset_create_failed(facts : WorkloadFacts) -> Finding? {
           detail,
           confidence: 0.9,
           evidence: [
-            "ReplicaSet/\{rs.name} desired=\{rs.desired}, ready=\{rs.ready}",
             "ReplicaSet/\{rs.name} condition: type=ReplicaFailure status=True reason=\{condition.reason} message=\{condition.message}",
           ],
           evidence_refs: [
@@ -685,7 +681,6 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
   }
   let confidence = if failed.length() > 0 { 0.9 } else { 0.75 }
   let evidence = [
-    "Deployment/\{facts.name} spec.replicas = \{facts.desired}, status.readyReplicas = \{facts.ready}",
     "owned ReplicaSets = \{facts.replicasets.length()}, Pods owned by them = \{facts.pod_count}",
   ]
   for event in failed {
@@ -700,22 +695,6 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
   }
   let refs : Array[Evidence] = [
     evidence_ref(
-      source="deployment",
-      resource_kind="Deployment",
-      object_name=facts.name,
-      field_path="spec.replicas",
-      observed_value="\{facts.desired}",
-      observed_at=None,
-    ),
-    evidence_ref(
-      source="deployment",
-      resource_kind="Deployment",
-      object_name=facts.name,
-      field_path="status.readyReplicas",
-      observed_value="\{facts.ready}",
-      observed_at=None,
-    ),
-    evidence_ref(
       source="snapshot",
       resource_kind="Deployment",
       object_name=facts.name,
@@ -724,6 +703,14 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
       observed_at=None,
     ),
   ]
+  for counter in facts.replica_evidence {
+    if counter.resource_kind == "Deployment" {
+      evidence.push(
+        "Deployment/\{facts.name} \{counter.field_path} = \{counter.observed_value}",
+      )
+      refs.push(counter)
+    }
+  }
   for event in failed {
     refs.push(
       evidence_ref(
@@ -785,7 +772,6 @@ fn rule_deployment_stalled(facts : WorkloadFacts) -> Finding? {
         confidence: 0.8,
         evidence: [
           "Deployment/\{facts.name} condition Progressing=False reason=ProgressDeadlineExceeded",
-          "Deployment/\{facts.name} desired=\{facts.desired}, ready=\{facts.ready}, available=\{facts.available}",
         ],
         evidence_refs: [
           evidence_ref(

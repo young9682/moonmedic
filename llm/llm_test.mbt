@@ -61,6 +61,8 @@ test "build_workload_prompt includes quota numbers and FailedCreate" {
   inspect(prompt.contains("payments-api"), content="true")
   inspect(prompt.contains("ResourceQuota"), content="true")
   inspect(prompt.contains("used=10"), content="true")
+  inspect(prompt.contains("readyReplicas"), content="false")
+  inspect(prompt.contains("availableReplicas"), content="false")
   inspect(prompt.contains("FailedCreate"), content="true")
 }
 

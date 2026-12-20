@@ -85,9 +85,11 @@ pub fn build_workload_prompt(
   out.push("")
   out.push("## 对象")
   out.push("- namespace/deployment: \{facts.ns}/\{facts.name}")
-  out.push(
-    "- spec.replicas: \{facts.desired}, readyReplicas: \{facts.ready}, availableReplicas: \{facts.available}",
-  )
+  for counter in facts.replica_evidence {
+    out.push(
+      "- \{counter.resource_kind}/\{counter.object_name} \{counter.field_path}: \{counter.observed_value}",
+    )
+  }
   if facts.pod_count_gaps.is_empty() {
     out.push("- 归属 Pod 数: \{facts.pod_count}")
   } else {
@@ -115,7 +117,7 @@ pub fn build_workload_prompt(
     out.push("")
     out.push("## ReplicaSet")
     for rs in facts.replicasets {
-      out.push("- \{rs.name}: desired=\{rs.desired}, ready=\{rs.ready}")
+      out.push("- \{rs.name}")
       for condition in rs.conditions {
         out.push(
           "  - \{condition.type_}=\{condition.status} reason=\{condition.reason} message=\{condition.message}",
