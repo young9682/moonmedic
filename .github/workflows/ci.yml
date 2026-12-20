@@ -38,6 +38,8 @@ jobs:
         run: moon fmt --check
       - name: moon check
         run: moon check
+      - name: Build native CLI
+        run: moon build cmd/main
       - name: core dependency boundary
         run: |
           if grep -R -n -E "kubemoon|moonmedic/llm" --include='moon.pkg' core rules snapshot; then
@@ -48,15 +50,16 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check Deployment evidence, replica count combinations and missing fields
+      - name: Check offline and API ownership, availability and replica count combinations
         run: |
           set -euo pipefail
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then
             evidence="$RUNNER_TEMP/pod-evidence"
             export MOONMEDIC_EVIDENCE_DIR="$evidence/offline"
+            export MOONMEDIC_API_EVIDENCE_DIR="$evidence/controlled-api"
             python -X utf8 eval/scripts/check-pod-evidence.py | tee "$evidence/offline-checks.txt"
           else
-            python -X utf8 eval/scripts/check-pod-evidence.py
+            MOONMEDIC_BIN="$GITHUB_WORKSPACE/_build/native/debug/build/cmd/main/main" python -X utf8 eval/scripts/check-pod-evidence.py
           fi
       - name: Check rollout inputs and policy combinations
         run: python eval/scripts/check-rollout-inputs.py

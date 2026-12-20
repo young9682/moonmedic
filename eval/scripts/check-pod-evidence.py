@@ -31,13 +31,14 @@ def run_cli(args, *, markdown=False, env=None, exit_code=0):
     return result.stdout if markdown else json.loads(result.stdout)
 
 
-def save_evidence(name, snapshot, report, markdown):
-    directory = os.environ.get("MOONMEDIC_EVIDENCE_DIR")
+def save_evidence(name, snapshot, report, markdown, *, api=False):
+    directory = os.environ.get("MOONMEDIC_API_EVIDENCE_DIR" if api else "MOONMEDIC_EVIDENCE_DIR")
     if not directory:
         return
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
-    for suffix, value in (("snapshot", snapshot), ("diagnosis", report)):
+    source = "responses" if api else "snapshot"
+    for suffix, value in ((source, snapshot), ("diagnosis", report)):
         text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
         (out / f"{name}.{suffix}.json").write_text(text, encoding="utf-8")
     (out / f"{name}.report.md").write_text(markdown, encoding="utf-8")
@@ -351,11 +352,125 @@ def terminal_quota():
             print(f"PASS {label}")
 
 
+def combination_cases():
+    # A healthy two-Pod workload with its last Available condition intact.
+    base = known_ready_snapshot()
+    dep = base["deployment"]
+    dep["status"] = {"observedGeneration": dep["metadata"]["generation"], "conditions": [
+        {"type": "Available", "status": "True", "reason": "MinimumReplicasAvailable"},
+    ]}
+    base["replicasets"][0]["status"] = {}
+    other = copy.deepcopy(base["pods"][0])
+    other["metadata"].update(uid="second", name="second")
+    base["pods"].append(other)
+    base.update(events=[], quotas=[], limit_ranges=[])
+    base.pop("data_status", None)
+    yield "healthy", base, "positive"
+
+    for status in ("missing", "zero", "available"):
+        for source in ("replicasets", "pods"):
+            for state in ("empty", "truncated"):
+                case = copy.deepcopy(base)
+                case[source] = []
+                case["data_status"] = {source: {"state": state, "seen": 0}}
+                if status != "available":
+                    case["deployment"]["status"] = {} if status == "missing" else {"replicas": 0}
+                if state == "truncated":
+                    expected = "truncated"
+                elif source == "replicasets":
+                    expected = "断链"
+                elif status == "available":
+                    expected = "Available=True"
+                else:
+                    # An intact RS and a complete empty Pod list with no contrary signal.
+                    expected = "zero"
+                yield f"{status}-{source}-{state}", case, expected
+
+    partial = copy.deepcopy(base)
+    partial["pods"].pop()
+    yield "availability-partial", partial, "Available=True"
+    partial["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = 1
+    yield "availability-min-one", partial, "positive"
+    for limit in (2, "100%"):
+        case = copy.deepcopy(base)
+        case["pods"] = []
+        case["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = limit
+        yield f"allow-zero-{str(limit).replace('%', 'pct')}", case, "zero"
+
+    for target in ("deployment", "rs", "rs-owner", "pod", "pod-owner"):
+        case = copy.deepcopy(base)
+        case["deployment"]["status"] = {}
+        rs = case["replicasets"][0]
+        objs = [case["deployment"]] if target == "deployment" else (
+            [rs] if target.startswith("rs") else case["pods"])
+        for obj in objs:
+            meta = obj["metadata"]
+            if target.endswith("-owner"):
+                meta = meta["ownerReferences"][0]
+            meta["uid"] = " \t "
+        yield f"blank-{target}", case, "metadata.uid" if target == "pod" else "UID"
+
+    duplicate = copy.deepcopy(base)
+    duplicate["replicasets"].append(copy.deepcopy(duplicate["replicasets"][0]))
+    yield "duplicate-rs", duplicate, "重复 UID"
+
+    for source in ("missing", "recreated", "other"):
+        case = copy.deepcopy(base)
+        case["deployment"]["status"] = {}
+        if source == "missing":
+            case["replicasets"] = []  # legacy snapshot with no data_status
+        elif source == "recreated":
+            case["replicasets"][0]["metadata"]["uid"] = "replacement"
+        else:
+            case["pods"][1]["metadata"]["ownerReferences"][0]["uid"] = "missing"
+        yield f"dangling-{source}", case, "断链"
+
+    yield "foreign-controller", fixture("e04-foreign-workload"), "zero"
+    yield "quota-zero", fixture("e01-quota-zero-pods"), "zero"
+
+
+def check_combination(label, case, expected, args, env=None, responses=None):
+    report = run_cli(args, env=env)
+    result = findings(report)
+    markdown = run_cli(args, env=env, markdown=True)
+    if expected in ("zero", "positive"):
+        assert "insufficient_evidence" not in result, (label, result.keys())
+        assert ("workload_no_pods" in result) == (expected == "zero"), label
+        assert ("[workload_no_pods]" in markdown) == (expected == "zero"), label
+        if label.endswith("quota-zero"):
+            assert "quota_exceeded" in result, label
+    else:
+        assert "insufficient_evidence" in result, (label, result.keys())
+        check_degraded(report, expected, ready=0)
+        assert "[workload_no_pods]" not in markdown and expected in markdown, label
+        if expected == "Available=True":
+            assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
+                       for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if responses is None:
+        save_evidence(label, case, report, markdown)
+    else:
+        save_evidence(label, responses, report, markdown, api=True)
+    print(f"PASS {label}")
+
+
+def offline_combinations():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "combo.json"
+        for name, case, expected in combination_cases():
+            path.write_text(json.dumps(case), encoding="utf-8")
+            check_combination("offline-" + name, case, expected, ["--snapshot", str(path)])
+
+
 def api_pages():
     snapshot = known_ready_snapshot()
     filler = {
         "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"uid": "foreign-dep"}]}
     }
+
+    # Exact page size must not introduce 999 duplicate identities.
+    foreign = [copy.deepcopy(filler) for _ in range(1000)]
+    for i, rs in enumerate(foreign):
+        rs["metadata"].update(name=f"foreign-{i}", uid=f"foreign-{i}")
 
     class ApiHandler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -377,13 +492,15 @@ def api_pages():
                     self.send_json(snapshot["deployment"])
                 return
             assert parse_qs(url.query) == {"limit": ["1000"]}, url
-            if key == "replicasets":
-                self.send_json(self.server.rs_page)
+            if key in self.server.pages:
+                self.send_json(self.server.pages[key])
                 return
             keys = {"resourcequotas": "quotas", "limitranges": "limit_ranges"}
             self.send_json({"metadata": {}, "items": snapshot[keys.get(key, key)]})
 
         def send_json(self, payload, *, status=200):
+            if self.server.record is not None:
+                self.server.record[self.path] = payload
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -404,15 +521,35 @@ def api_pages():
                    if not key.startswith(("MOONMEDIC_LLM_", "MOONMEDIC_TOKEN", "MOONMEDIC_CA_FILE"))}
             env["MOONMEDIC_SERVER"] = f"http://127.0.0.1:{server.server_port}"
             args = ["--deployment", snapshot["ns"], snapshot["target_name"]]
+            original = snapshot
+            for name, snapshot, expected in combination_cases():
+                server.pages = {}
+                for source in ("pods", "replicasets"):
+                    status = snapshot.get("data_status", {}).get(source, {})
+                    state = status.get("state") if isinstance(status, dict) else status
+                    meta = {"continue": "next"} if state == "truncated" else {}
+                    server.pages[source] = {"metadata": meta, "items": snapshot[source]}
+                cli = ["--deployment", snapshot["ns"], snapshot["target_name"]]
+                server.record = {}
+                check_combination("api-" + name, snapshot, expected, cli, env, server.record)
+            snapshot = fixture("e01-quota-zero-pods")
+            for source in ("pods", "replicasets"):
+                server.pages = {source: {"metadata": {"remainingItemCount": 1}, "items": []}}
+                server.record = {}
+                check_combination("api-remaining-" + source, snapshot, "truncated",
+                                  ["--deployment", snapshot["ns"], snapshot["target_name"]], env, server.record)
+            server.record = None
+            snapshot = original
+            server.pages = {}
             cases = [
-                ("exact-cap", [*snapshot["replicasets"], *[filler] * 999], "", None),
-                ("server-ignored-cap", [filler] * 1000 + snapshot["replicasets"], "", "truncated(seen=1000)"),
+                ("exact-cap", [*snapshot["replicasets"], *foreign[:999]], "", None),
+                ("server-ignored-cap", foreign + snapshot["replicasets"], "", "truncated(seen=1000)"),
                 ("short-page", [filler], "opaque-token", "truncated(seen=1)"),
                 ("empty-page", [], "opaque-token", "truncated(seen=0)"),
                 ("invalid-continuation", [], 42, "invalid list metadata.continue"),
             ]
             for name, items, continuation, reason in cases:
-                server.rs_page = {"metadata": {"continue": continuation}, "items": items}
+                server.pages["replicasets"] = {"metadata": {"continue": continuation}, "items": items}
                 result = run_cli(args, env=env)
                 if reason is None:
                     ids = findings(result)
@@ -422,7 +559,7 @@ def api_pages():
                 print(f"PASS api-{name}")
             env["MOONMEDIC_LLM_BASE_URL"] = env["MOONMEDIC_SERVER"] + "/v1"
             env["MOONMEDIC_LLM_MODEL"] = "test-narrator"
-            server.rs_page = {"metadata": {"continue": "opaque-token"}, "items": []}
+            server.pages["replicasets"] = {"metadata": {"continue": "opaque-token"}, "items": []}
             check_degraded(run_cli(args, env=env), "truncated(seen=0)")
             assert server.summary_requests == 0
             print("PASS incomplete-evidence-skips-llm")
@@ -454,4 +591,5 @@ if __name__ == "__main__":
     replica_counters()
     counter_provenance()
     terminal_quota()
+    offline_combinations()
     api_pages()
