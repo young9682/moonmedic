@@ -2,11 +2,13 @@
 
 仓库提供 Pod 与 Deployment 的只读诊断。Deployment 路径覆盖零 Pod、部分副本、准入拒绝、证据不足和受配额限制的滚动发布。MoonBit 核心生成 Markdown 与 JSON 所需的诊断结果。[申报书](项目申报书.md) · [三分钟演示](DEMO.md)
 
-## 0.1.6 重提验收说明
+## 0.1.7 重提验收说明
 
-上次验收发现，采集数据缺失或截断时，moonmedic 可能把仍有就绪副本的 Deployment 误报为零实例。0.1.6 在未匹配到归属 Pod 且 ReplicaSet 或 Pod 的归属引用缺失或为空时，报告 `insufficient_evidence`。即使控制器计数为零，也会暂停零 Pod 判断、精确配额缺口计算和依赖该计数的路径分析。若同一命名空间确有独立对象缺少归属引用，这一保守处理也可能使真实零 Pod 暂时无法确认。
+上次验收发现，采集信息缺失或截断时，仍有就绪副本的 Deployment 可能被误报为零实例。0.1.7 将归属 Pod 数与控制器状态交叉核对。同一控制器的副本计数可能重叠，所以只取最大值作为副本数下限。Deployment 和每个归属 ReplicaSet（RS）都检查 `status` 中的 `replicas`、`readyReplicas`、`availableReplicas`，Deployment 另查 `updatedReplicas`，RS 另查 `fullyLabeledReplicas`。将 Deployment 的下限和各归属 RS 的下限之和分别与匹配到的 Pod 数比较。两个下限都不能代替就绪数。
 
-全新 Linux 环境从 Mooncakes 安装 0.1.6 后，同一二进制通过 Kubernetes v1.33.1 kind 集群复验和 55 项离线及受控 API 检查。
+任一下限超过匹配数、计数格式无效、RS 或 Pod 列表不可用或截断时，报告 `insufficient_evidence`，暂停零 Pod 判断、精确配额缺口和依赖该计数的路径分析。匹配数为零时，若同一命名空间有 RS 或 Pod 缺少归属引用或引用为空，也会保守降级，独立对象可能因此影响判断。缺失的计数不写成零。若快照把丢失的列表标为完整空列表，同时抹去所有相反证据，仅凭这份快照无法识别丢失。
+
+在全新 Linux 环境从 Mooncakes 安装 0.1.7 后，同一二进制通过 Kubernetes v1.33.1 kind 集群复验和 86 项离线及受控 API 检查。
 
 | 场景 | 安装包实测结果 |
 |---|---|
@@ -14,11 +16,13 @@
 | ReplicaSet LIST 403 | 保留控制器报告的 2 个就绪副本，归属总数标为未知。 |
 | Pod LIST 403 | 保留控制器报告的 2 个就绪副本，归属总数标为未知。 |
 | Deployment GET 403 | 同一部署仍有 2 个 Ready Pod。CLI 输出 `phase=Unknown` 和唯一的 `insufficient_evidence` finding，退出码为 `1`。 |
+| 离线计数组合 | 两类控制器各仅保留一项正计数，分别将对应 RS 或 Pod 列表设为空、截断、不可用。共 24 组均保留原字段并报告证据不足，未报零 Pod。 |
+| 离线字段对照 | 同一份 E01 零 Pod 快照，省略 `readyReplicas` 或显式给 `0` 均能诊断零 Pod，仅后者引用该零值。`null`、负数、小数、字符串及超出 Int32 的计数均降级。 |
 | 离线归属反例 | 保留 Ready Pod，将 Deployment 计数置零，分别省略或清空 ReplicaSet、Pod 的 `ownerReferences`。四组均提示证据不足，未报零 Pod。 |
 | 受控 API | Deployment GET 返回 401、403、404、503 或连接中断时，显式诊断和同名回退均输出 `insufficient_evidence` 及 GET 错误，退出码为 `1`。 |
 | 身份与配额 | Pod UID 缺失、无效或重复时提示无法可靠去重。配额估算只计非终态 Pod，加入 Failed 或 Succeeded Pod 的两个对照均给出 `hard ≥2`。 |
 
-[Mooncakes 0.1.6](https://mooncakes.io/docs/young9682/moonmedic@0.1.6) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/49316621531) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/848d953f60d7d4f1f2c2971969d2dffb8f961ccd/eval/results/mooncakes-0.1.6-pod-evidence.zip)
+[Mooncakes 0.1.7](https://mooncakes.io/docs/young9682/moonmedic@0.1.7) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/50586457203) · [原始证据 ZIP 下载（无需登录）](https://raw.githubusercontent.com/young9682/moonmedic/44ba0b1107b89bbc43b91db4b9444b17ef605c25/eval/results/mooncakes-0.1.7-pod-evidence.zip)
 
 ## 从全新检出验证
 
@@ -34,6 +38,8 @@ python -X utf8 eval/scripts/check-pod-evidence.py # 离线快照和本地 API �
 python -X utf8 eval/scripts/check-rollout-inputs.py
 ```
 
+MoonBit 库调用方若直接用结构体字面量构造 `WorkloadFacts`，需补充 `replica_evidence` 字段。没有原始计数证据时传 `[]`。使用已有构造函数或 CLI 无需调整。
+
 ## 验收项目
 
 | 项目 | 可检查的结果 |
@@ -48,7 +54,11 @@ python -X utf8 eval/scripts/check-rollout-inputs.py
 
 ## 真实集群验证
 
-手动运行 GitHub Actions 的 `ci` 工作流可复验发布包。工作流从 `moon.mod` 读取版本，用 Mooncakes 安装出的二进制执行 CLI 回归和 kind 脚本。`registry-install.txt` 记录安装版本、源码提交和二进制 SHA-256。`offline-checks.txt` 记录回归结果，`offline/` 保存 18 个离线反例的输入及 JSON、Markdown 输出。公开 ZIP 也保留真实集群的 Deployment、RS、Pod、配额、原始 HTTP 403 响应及 Deployment GET 403 时的 CLI 退出码。[0.1.6 源码](https://github.com/young9682/moonmedic/commit/f681e3016094e5836bcae422cb99850b1d7e7a51) · [复验脚本](../eval/scripts/pod-evidence-kind.sh)
+手动触发 GitHub Actions 的 `ci` 工作流，在全新目录安装 `moon.mod` 指定的 Mooncakes 版本。`check-pod-evidence.py` 和 `pod-evidence-kind.sh` 使用安装出的 CLI。单测、15 项场景回放、滚动策略检查和下方滚动恢复实验使用同一提交的源码构建。
+
+ZIP 内 `registry-install.txt` 记录安装版本、源码提交和二进制 SHA-256。`offline-checks.txt` 列出 86 项结果，`offline/` 保存 27 组快照、JSON 诊断和 Markdown 报告。可直接对照 `replicasets-empty-updatedReplicas`、`pods-empty-fullyLabeledReplicas` 及 `counter-missing`、`counter-zero`。根目录保存集群对象、原始 403 响应和 Deployment GET 403 的退出码。[0.1.7 源码](https://github.com/young9682/moonmedic/commit/fcc363ab7a137b8b7bfcdbbeb253e775e3168815) · [组合回归](../eval/scripts/check-pod-evidence.py) · [集群复验](../eval/scripts/pod-evidence-kind.sh)
+
+原始 ZIP 的 SHA-256 为 `a733dc85d2ee964ff24123503454685a61afe181210530cae9f529b93d50baa2`。
 
 列表续页与 1,000 条上限由本地受控 API 响应验证。短页和空页只要有续页标记就属于截断，刚好 1,000 条且没有续页标记的完整响应可正常计数。部署与列表分次读取，计数矛盾时输出观测差异并提示重新采集。
 
