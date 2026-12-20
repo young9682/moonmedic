@@ -96,6 +96,19 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 | 滚动发布 | 可达性搜索、最低配额与最低 `maxUnavailable`、kind 实测 | ✅ |
 | Phase C | StatefulSet/DaemonSet、节点容量、上一容器日志、日志签名 | 可选 |
 
+## 安装与离线复现
+
+安装 [MoonBit 工具链](https://www.moonbitlang.com/download/) 后，在仓库根目录用 Bash 执行以下命令。首次安装需要联网下载发布包，快照回放无需集群和模型端点。
+
+```bash
+mkdir -p _build/consumer/bin
+moon update
+moon install young9682/moonmedic/cmd/main@0.1.8 --bin "$PWD/_build/consumer/bin"
+_build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
+```
+
+预期结果同时包含 `quota_exceeded` 和 `workload_no_pods`。换用 `e05-incomplete-evidence.snapshot.json` 时应看到 `insufficient_evidence`，不能据此认定零 Pod。Windows 安装后的可执行文件为 `main.exe`。
+
 ## 开发
 
 依赖:MoonBit 工具链([moon](https://www.moonbitlang.com/download/))、
@@ -154,7 +167,8 @@ moon run cmd/main -- prod payments-api
 ```bash
 moon fmt --check   # 格式
 moon check         # 类型检查
-moon test          # 56 个测试
+moon build cmd/main
+moon test          # 60 个测试
 bash eval/scripts/run-all.sh
 ```
 
