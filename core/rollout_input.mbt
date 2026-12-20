@@ -49,7 +49,7 @@ fn controller_uid(raw : Json, kind : String) -> String? {
     if field(r, "kind") == Json::string(kind) &&
       field(r, "controller") == Json::boolean(true) &&
       field(r, "uid") is String(uid) &&
-      !uid.is_empty() {
+      @rules.valid_uid(uid) {
       return Some(uid)
     }
   }

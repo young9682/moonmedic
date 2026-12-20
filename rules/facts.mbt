@@ -215,10 +215,17 @@ fn conditions_from_json(raw_status : Json) -> Array[ConditionFact] {
 }
 
 ///|
+/// Kubernetes UIDs are opaque. Reject whitespace rather than normalizing
+/// two distinct identifiers into an apparent owner match.
+pub fn valid_uid(uid : String) -> Bool {
+  !uid.trim().is_empty() && uid.iter().all(fn(c) { c > ' ' && c != '\u007f' })
+}
+
+///|
 /// metadata.uid of an object, used to follow ownerReferences.
 pub fn object_uid(raw : Json) -> String? {
   if raw is Object(fields) && fields.get("metadata") is Some(Object(meta)) {
-    json_sf(meta, "uid")
+    json_sf(meta, "uid").filter(valid_uid)
   } else {
     None
   }
@@ -229,6 +236,7 @@ pub fn object_uid(raw : Json) -> String? {
 /// path proves that a ReplicaSet (and therefore its Pods) belongs to the
 /// Deployment being diagnosed.
 pub fn owned_by_uid(raw : Json, uid : String) -> Bool {
+  guard valid_uid(uid) else { return false }
   guard raw is Object(fields) else { return false }
   guard fields.get("metadata") is Some(Object(meta)) else { return false }
   guard meta.get("ownerReferences") is Some(Array(refs)) else { return false }
@@ -343,7 +351,7 @@ pub fn WorkloadFacts::from_deployment(
       conditions = conditions_from_json(Json::object(status))
     }
   }
-  let uid = object_uid(deployment_raw).filter(fn(uid) { !uid.is_empty() })
+  let uid = object_uid(deployment_raw)
   if uid is None {
     gaps.push("Deployment 缺少 UID，无法按归属过滤 ReplicaSet")
   }
@@ -368,7 +376,7 @@ pub fn WorkloadFacts::from_deployment(
         Some(Object(meta)) => json_sf(meta, "name").unwrap_or("")
         _ => ""
       }
-      if object_uid(raw).filter(fn(uid) { !uid.is_empty() }) is None {
+      if object_uid(raw) is None {
         gaps.push("ReplicaSet/\{rs_name} 缺少 UID，无法关联 Pod")
       }
       let counts = read_replica_counts(
@@ -387,7 +395,7 @@ pub fn WorkloadFacts::from_deployment(
       })
     }
   }
-  if gaps.is_empty() {
+  if replicasets_status.is_usable() && pods_status.is_usable() {
     if reported > pod_count {
       gaps.push(
         "观测冲突：Deployment 报告至少 \{reported} 个副本，归属列表仅匹配到 \{pod_count} 个 Pod",

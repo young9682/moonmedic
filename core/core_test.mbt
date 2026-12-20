@@ -43,6 +43,32 @@ test "offline workload snapshot yields the quota causal chain" {
 }
 
 ///|
+test "unresolved ReplicaSet identity cannot establish a zero count" {
+  let input = @json.parse(
+    (
+      #|{"ns":"prod","target_kind":"Deployment","target_name":"web",
+      #| "deployment":{"metadata":{"uid":"d","name":"web"},"spec":{"replicas":2}},
+      #| "replicasets":[],"pods":[{"metadata":{"uid":"p","ownerReferences":[{"uid":"lost","kind":"ReplicaSet"}]}}],
+      #| "events":[],"quotas":[]}
+    ),
+  )
+  let result = @core.diagnose(
+    @snapshot.ClusterSnapshot::from_json(input).unwrap(),
+  )
+  let ids = finding_ids(result.diagnosis.findings)
+  inspect(list_contains(ids, "insufficient_evidence"), content="true")
+  inspect(list_contains(ids, "workload_no_pods"), content="false")
+}
+
+///|
+test "UID validation never trims a malformed owner into a match" {
+  for uid in ["", " ", "\t", " a", "a b", "a\n"] {
+    inspect(@rules.valid_uid(uid), content="false")
+  }
+  inspect(@rules.valid_uid("rs-1"), content="true")
+}
+
+///|
 test "offline Pod snapshot yields runtime findings" {
   let snapshot = @snapshot.ClusterSnapshot::from_json(@json.parse(POD_SNAPSHOT)).unwrap()
   let result = @core.diagnose(snapshot)

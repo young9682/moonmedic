@@ -31,6 +31,8 @@ pub fn run_all(PodFacts) -> Array[Finding]
 
 pub fn run_all_workload(WorkloadFacts) -> Array[Finding]
 
+pub fn valid_uid(String) -> Bool
+
 // Errors
 
 // Types and methods

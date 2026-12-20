@@ -64,12 +64,18 @@ fn decode_list_page(
   }
   let has_more = match fields.get("metadata") {
     None => false
-    Some(Object(meta)) =>
+    Some(Object(meta)) => {
+      let remaining = match meta.get("remainingItemCount") {
+        None | Some(Null) => false
+        Some(Number(n, ..)) if n >= 0.0 => n > 0.0
+        _ => return Err("invalid list metadata.remainingItemCount")
+      }
       match meta.get("continue") {
-        None => false
-        Some(String(token)) => !token.is_empty()
+        None => remaining
+        Some(String(token)) => remaining || !token.is_empty()
         _ => return Err("invalid list metadata.continue")
       }
+    }
     _ => return Err("invalid list metadata")
   }
   let kept : Array[Json] = []

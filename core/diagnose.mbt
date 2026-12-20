@@ -45,7 +45,7 @@ fn diagnose_workload(
   quotas : Array[@rules.QuotaFact],
 ) -> SnapshotDiagnosis {
   let deployment_uid = match snapshot.deployment {
-    Some(raw) => @rules.object_uid(raw).filter(fn(uid) { !uid.is_empty() })
+    Some(raw) => @rules.object_uid(raw)
     None => None
   }
   // Scope the ReplicaSet list to the target Deployment before counting Pods:
@@ -68,6 +68,7 @@ fn diagnose_workload(
     scoped_replicasets,
     snapshot.pods,
   )
+  check_owner_chains(snapshot.replicasets, snapshot.pods, ownership_gaps)
   let deployment_status_known = snapshot.deployment is Some(raw) &&
     has_replica_counts(raw, "updatedReplicas")
   let rs_status_known = !scoped_replicasets.is_empty() &&
@@ -294,11 +295,51 @@ fn has_invalid_owner_reference(raw : Json) -> Bool {
       .iter()
       .any(fn(reference) {
         match field(reference, "uid") {
-          String(uid) => uid.is_empty()
+          String(uid) => !@rules.valid_uid(uid)
           _ => true
         }
       })
     _ => true
+  }
+}
+
+///|
+/// A namespace-wide Pod list may include other controllers. A known foreign
+/// RS is harmless. A missing RS breaks the chain, even when every UID exists
+/// on the Pod. Labels alone must never establish ownership.
+fn check_owner_chains(
+  sets : Array[Json],
+  pods : Array[Json],
+  gaps : Array[String],
+) -> Unit {
+  let seen : Map[String, Bool] = {}
+  for rs in sets {
+    guard @rules.object_uid(rs) is Some(uid) else { continue }
+    if seen.contains(uid) {
+      gaps.push("ReplicaSet 列表存在重复 UID \{uid}")
+      return
+    }
+    seen[uid] = true
+  }
+  for pod in pods {
+    guard field(field(pod, "metadata"), "ownerReferences") is Array(refs) else {
+      continue
+    }
+    for owner in refs {
+      if field(owner, "kind") is String(kind) &&
+        kind != "ReplicaSet" &&
+        !kind.is_empty() {
+        continue
+      }
+      if field(owner, "uid") is String(uid) &&
+        @rules.valid_uid(uid) &&
+        !seen.contains(uid) {
+        gaps.push(
+          "Pod 归属断链：列表中找不到 ownerReferences 指向的 ReplicaSet UID \{uid}",
+        )
+        return
+      }
+    }
   }
 }
 
@@ -313,7 +354,7 @@ fn count_owned_pods(
   let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
-      Some(uid) if !uid.is_empty() => uids.push(uid)
+      Some(uid) => uids.push(uid)
       _ => ()
     }
   }
@@ -321,7 +362,7 @@ fn count_owned_pods(
   let gaps : Array[String] = []
   let mut missing_uid_count = 0
   for pod in pods {
-    guard @rules.object_uid(pod) is Some(uid) && !uid.is_empty() else {
+    guard @rules.object_uid(pod) is Some(uid) else {
       missing_uid_count = missing_uid_count + 1
       continue
     }
