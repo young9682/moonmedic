@@ -309,6 +309,85 @@ pub fn QuotaFact::hard_quantity(self : QuotaFact, resource : String) -> String? 
 }
 
 ///|
+/// Shared by the availability cross-check and the rollout search. Integer
+/// policy values and percentages are resolved against the same replica count.
+pub fn resolve_rolling_budget(
+  replicas : Int32,
+  max_surge : Json,
+  max_unavailable : Json,
+) -> (Int32, Int32)? {
+  guard replicas > 0 && replicas <= 100000000 else { return None }
+  let max_budget = 10000000000L
+  let surge_scaled = scaled_budget(max_surge, replicas, max_budget)
+  let unavailable_scaled = scaled_budget(max_unavailable, replicas, 100L)
+  guard surge_scaled >= 0 &&
+    surge_scaled <= max_budget &&
+    unavailable_scaled >= 0 &&
+    (surge_scaled > 0 || unavailable_scaled > 0) else {
+    return None
+  }
+  let surge = ((surge_scaled + 99L) / 100L).to_int()
+  let unavailable = (unavailable_scaled / 100L).to_int()
+  // ResolveFenceposts allows one unavailable replica when both round to zero.
+  Some(
+    (
+      surge,
+      if surge == 0 && unavailable == 0 {
+        1
+      } else {
+        unavailable.min(replicas)
+      },
+    ),
+  )
+}
+
+///|
+fn scaled_budget(raw : Json, replicas : Int32, percent_limit : Int64) -> Int64 {
+  if raw is Number(n, ..) &&
+    n >= 0.0 &&
+    n <= 100000000.0 &&
+    n.to_int().to_double() == n {
+    return n.to_int().to_int64() * 100L
+  }
+  guard raw is String(text) && text.has_suffix("%") && text.length() > 1 else {
+    return -1L
+  }
+  let digits = text[:text.length() - 1]
+  guard digits.iter().all(fn(c) { c >= '0' && c <= '9' }) else { return -1L }
+  let percent = @string.parse_int64(digits, base=10) catch { _ => return -1L }
+  guard percent <= percent_limit else { return -1L }
+  percent * replicas.to_int64()
+}
+
+///|
+fn availability_floor(fields : Map[String, Json], desired : Int32) -> Int32? {
+  guard fields.get("spec") is Some(Object(spec)) else { return None }
+  let strategy = match spec.get("strategy") {
+    None => {}
+    Some(Object(s)) => s
+    _ => return None
+  }
+  if strategy.get("type") == Some(Json::string("Recreate")) {
+    return Some(desired)
+  }
+  let policy = match strategy.get("rollingUpdate") {
+    None => {}
+    Some(Object(ru)) => ru
+    _ => return None
+  }
+  let default_value = Json::string("25%")
+  guard resolve_rolling_budget(
+      desired,
+      policy.get("maxSurge").unwrap_or(default_value),
+      policy.get("maxUnavailable").unwrap_or(default_value),
+    )
+    is Some((_, unavailable)) else {
+    return None
+  }
+  Some(desired - unavailable)
+}
+
+///|
 /// Build workload facts by walking Deployment -> ReplicaSet -> Pod count.
 /// `pod_count` is the number of Pods whose ownerReference points at any of
 /// the owned ReplicaSets. The count is exact only when pod_count_gaps is empty.
@@ -349,6 +428,24 @@ pub fn WorkloadFacts::from_deployment(
     reported = replica_lower_bound(counts)
     if fields.get("status") is Some(Object(status)) {
       conditions = conditions_from_json(Json::object(status))
+      // Available=True is not a ready count. It only rules out totals below
+      // the policy minimum, which can legitimately be zero.
+      if desired > 0 &&
+        conditions
+        .iter()
+        .any(fn(c) { c.type_ == "Available" && c.status == "True" }) {
+        match availability_floor(fields, desired) {
+          Some(floor) if pod_count < floor =>
+            gaps.push(
+              "观测冲突：Deployment Available=True，策略最低可用 \{floor}，仅匹配到 \{pod_count} 个 Pod",
+            )
+          None if pod_count == 0 =>
+            gaps.push(
+              "Deployment Available=True，无法核实最低可用数，不能确认零 Pod",
+            )
+          _ => ()
+        }
+      }
     }
   }
   let uid = object_uid(deployment_raw)
@@ -422,7 +519,7 @@ pub fn WorkloadFacts::from_deployment(
     pod_count,
     non_terminal_pod_count: non_terminal_pod_count.unwrap_or(pod_count),
     pod_count_gaps: gaps,
-    pod_missing: gaps.is_empty() && pod_count == 0 && desired > 0,
+    pod_missing: desired > 0 && observe_pods(pod_count, gaps) is Zero,
     replicasets_status,
     pods_status,
     quotas_status,

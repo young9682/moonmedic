@@ -136,7 +136,7 @@ fn diagnose_workload(
   if scoped_by_uid &&
     scoped_replicasets.length() >= 2 &&
     snapshot.deployment is Some(dep) {
-    if facts.pod_count_gaps.is_empty() {
+    if !(facts.pod_observation() is Unknown(_)) {
       match rollout_finding(snapshot, dep, scoped_replicasets) {
         Ok(finding) => findings.push(finding)
         Err(reason) => notes.push("滚动发布路径未判定：" + reason)

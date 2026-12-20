@@ -208,6 +208,43 @@ fn quota_fixture_facts(
 }
 
 ///|
+test "Pod observations distinguish exact totals from lower bounds" {
+  let rs = @json.parse(REPLICASET_HEALTHY)
+  let quota = @json.parse(QUOTA_COMPUTE)
+  let zero = workload_fixture_facts(rs, quota, [])
+  let one = workload_fixture_facts(rs, quota, [], pod_count=1)
+  let partial = workload_fixture_facts(
+    rs,
+    quota,
+    [],
+    pod_count=1,
+    pods_status=@snapshot.Truncated(1),
+  )
+  inspect(zero.pod_observation() is Zero, content="true")
+  inspect(one.pod_observation() is Positive(1), content="true")
+  inspect(partial.pod_observation() is Unknown(1), content="true")
+}
+
+///|
+test "availability and rollout clamp and round the same budget" {
+  let quarter = Json::string("25%")
+  let zero = Json::number(0)
+  inspect(
+    @rules.resolve_rolling_budget(2, quarter, quarter) is Some((1, 0)),
+    content="true",
+  )
+  inspect(
+    @rules.resolve_rolling_budget(1, zero, quarter) is Some((0, 1)),
+    content="true",
+  )
+  inspect(
+    @rules.resolve_rolling_budget(2, quarter, Json::number(3)) is Some((1, 2)),
+    content="true",
+  )
+  inspect(@rules.resolve_rolling_budget(2, zero, zero) is None, content="true")
+}
+
+///|
 test "quota scenario: missing Pod is explained by quota + FailedCreate" {
   let events = [
     event(

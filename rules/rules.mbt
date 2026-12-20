@@ -560,7 +560,7 @@ fn pods_quota_recommendation(
 ) -> String? {
   let needed = facts.desired - facts.non_terminal_pod_count
   if needed <= 0 ||
-    !facts.pod_count_gaps.is_empty() ||
+    facts.pod_observation() is Unknown(_) ||
     !facts.quotas_status.is_usable() {
     return None
   }
@@ -670,7 +670,7 @@ fn rule_replicaset_create_failed(facts : WorkloadFacts) -> Finding? {
 /// Rule: the workload desires Pods but none exist. This is the symptom that
 /// a Pod-only diagnosis cannot see.
 fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
-  if !facts.pod_missing {
+  if facts.desired <= 0 || !(facts.pod_observation() is Zero) {
     return None
   }
   let failed : Array[EventFact] = []
@@ -853,10 +853,23 @@ fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
   if reasons.is_empty() {
     return None
   }
-  if !facts.pod_count_gaps.is_empty() {
+  if facts.pod_observation() is Unknown(observed) {
     reasons.push("归属 Pod 总数无法确定")
-    if facts.pod_count > 0 {
-      reasons.push("快照中至少观察到 \{facts.pod_count} 个归属 Pod")
+    if observed > 0 {
+      reasons.push("快照中至少观察到 \{observed} 个归属 Pod")
+    }
+    if facts.conditions
+      .iter()
+      .any(fn(c) { c.type_ == "Available" && c.status == "True" }) {
+      refs.push(
+        evidence_ref(
+          source="deployment",
+          resource_kind="Deployment",
+          object_name=facts.name,
+          field_path="status.conditions[Available].status",
+          observed_value="True",
+        ),
+      )
     }
     for counter in facts.replica_evidence {
       reasons.push(

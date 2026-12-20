@@ -27,6 +27,8 @@ pub fn quantity_saturated(String, String) -> Bool
 
 pub fn quota_usage_percent(String, String) -> Int32?
 
+pub fn resolve_rolling_budget(Int32, @json.Json, @json.Json) -> (Int32, Int32)?
+
 pub fn run_all(PodFacts) -> Array[Finding]
 
 pub fn run_all_workload(WorkloadFacts) -> Array[Finding]
@@ -101,6 +103,12 @@ pub struct PodFacts {
 pub fn PodFacts::empty(events~ : Array[EventFact], logs? : String) -> Self
 pub fn PodFacts::from_pod(@json.Json, events~ : Array[EventFact], logs? : String) -> Self
 
+pub(all) enum PodObservation {
+  Unknown(Int32)
+  Zero
+  Positive(Int32)
+}
+
 pub(all) struct QuotaFact {
   name : String
   hard : Array[(String, String)]
@@ -146,6 +154,7 @@ pub(all) struct WorkloadFacts {
 }
 pub fn WorkloadFacts::empty(ns~ : String, kind~ : String, name~ : String, events~ : Array[EventFact], quotas~ : Array[QuotaFact], pods_status? : @snapshot.ListStatus, events_status? : @snapshot.ListStatus, replicasets_status? : @snapshot.ListStatus, quotas_status? : @snapshot.ListStatus) -> Self
 pub fn WorkloadFacts::from_deployment(@json.Json, Array[@json.Json], events~ : Array[EventFact], quotas~ : Array[QuotaFact], pod_count~ : Int32, non_terminal_pod_count? : Int32, pods_status~ : @snapshot.ListStatus, events_status~ : @snapshot.ListStatus, replicasets_status? : @snapshot.ListStatus, quotas_status? : @snapshot.ListStatus, ownership_gaps? : Array[String]) -> Self
+pub fn WorkloadFacts::pod_observation(Self) -> PodObservation
 
 pub struct WorkloadRule {
   id : String

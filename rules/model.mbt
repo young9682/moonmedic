@@ -122,6 +122,31 @@ pub(all) struct QuotaFact {
 pub type ListStatus = @snapshot.ListStatus
 
 ///|
+/// Missing evidence and an observed zero must never be interchangeable.
+/// Unknown carries the number of individually verified Pods, not a total.
+pub(all) enum PodObservation {
+  Unknown(Int32)
+  Zero
+  Positive(Int32)
+}
+
+///|
+fn observe_pods(count : Int32, gaps : Array[String]) -> PodObservation {
+  if !gaps.is_empty() {
+    Unknown(count)
+  } else if count == 0 {
+    Zero
+  } else {
+    Positive(count)
+  }
+}
+
+///|
+pub fn WorkloadFacts::pod_observation(self : WorkloadFacts) -> PodObservation {
+  observe_pods(self.pod_count, self.pod_count_gaps)
+}
+
+///|
 pub(all) struct WorkloadFacts {
   ns : String
   kind : String
