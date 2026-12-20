@@ -128,6 +128,7 @@ pub(all) struct WorkloadFacts {
   desired : Int32
   ready : Int32
   available : Int32
+  replica_evidence : Array[Evidence]
   conditions : Array[ConditionFact]
   replicasets : Array[ReplicaSetFact]
   events : Array[EventFact]

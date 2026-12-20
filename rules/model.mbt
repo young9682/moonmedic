@@ -129,6 +129,8 @@ pub(all) struct WorkloadFacts {
   desired : Int32
   ready : Int32
   available : Int32
+  // Only validated, present fields may be cited as observations.
+  replica_evidence : Array[Evidence]
   conditions : Array[ConditionFact]
   replicasets : Array[ReplicaSetFact]
   events : Array[EventFact]
@@ -164,6 +166,7 @@ pub fn WorkloadFacts::empty(
     desired: 0,
     ready: 0,
     available: 0,
+    replica_evidence: [],
     conditions: [],
     replicasets: [],
     events,

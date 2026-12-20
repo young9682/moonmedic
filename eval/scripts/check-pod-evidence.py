@@ -250,6 +250,43 @@ def offline():
         print("PASS intentionally-scaled-to-zero")
 
 
+def replica_counters():
+    # Losing the RS list leaves a Ready Pod. Losing the Pod list leaves its RS.
+    base = known_ready_snapshot()
+    base["deployment"]["status"] = {}
+    base["replicasets"][0]["status"] = {}
+    common = ("replicas", "readyReplicas", "availableReplicas")
+    controllers = (
+        ("Deployment", "replicasets", "updatedReplicas"),
+        ("ReplicaSet", "pods", "fullyLabeledReplicas"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "counter.json"
+        args = ["--snapshot", str(path)]
+        for kind, source, extra in controllers:
+            for key in (extra, *common):
+                for state in ("empty", "truncated", "unavailable"):
+                    case = copy.deepcopy(base)
+                    obj = case["deployment"] if kind == "Deployment" else case["replicasets"][0]
+                    obj["status"] = {key: 1}
+                    case[source] = []
+                    case["data_status"][source] = {"state": state, "seen": 0}
+                    path.write_text(json.dumps(case), encoding="utf-8")
+                    report = run_cli(args)
+                    reason = "观测冲突" if state == "empty" else state
+                    check_degraded(report, reason, ready=0)
+                    refs = findings(report)["insufficient_evidence"]["evidence_refs"]
+                    counters = [(r["resource_kind"], r["object_name"], r["field_path"], r["observed_value"])
+                                for r in refs if r["field_path"].startswith("status.")]
+                    assert counters == [(kind, obj["metadata"]["name"], f"status.{key}", "1")], counters
+                    name = f"{source}-{state}-{key}"
+                    if key == extra and state == "empty":
+                        markdown = run_cli(args, markdown=True)
+                        assert "[workload_no_pods]" not in markdown and key in markdown, markdown
+                        save_evidence(name, case, report, markdown)
+                    print(f"PASS {name}")
+
+
 def terminal_quota():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "terminal-pod.snapshot.json"
@@ -386,5 +423,6 @@ def api_pages():
 
 if __name__ == "__main__":
     offline()
+    replica_counters()
     terminal_quota()
     api_pages()

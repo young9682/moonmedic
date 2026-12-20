@@ -69,9 +69,11 @@ fn diagnose_workload(
     snapshot.pods,
   )
   let deployment_status_known = snapshot.deployment is Some(raw) &&
-    has_replica_counts(raw)
+    has_replica_counts(raw, "updatedReplicas")
   let rs_status_known = !scoped_replicasets.is_empty() &&
-    scoped_replicasets.iter().all(has_replica_counts)
+    scoped_replicasets
+    .iter()
+    .all(fn(rs) { has_replica_counts(rs, "fullyLabeledReplicas") })
   for
     (label, objects, status_known) in [
       ("ReplicaSet", snapshot.replicasets, deployment_status_known),
@@ -255,11 +257,12 @@ fn owned_replicasets(
 }
 
 ///|
-fn has_replica_counts(raw : Json) -> Bool {
+fn has_replica_counts(raw : Json, extra : String) -> Bool {
   let status = field(raw, "status")
-  for key in ["replicas", "readyReplicas", "availableReplicas"] {
+  for key in ["replicas", "readyReplicas", "availableReplicas", extra] {
     if field(status, key) is Number(value, ..) &&
       value >= 0.0 &&
+      value <= 2147483647.0 &&
       value.to_int().to_double() == value {
       return true
     }

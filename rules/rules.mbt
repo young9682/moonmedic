@@ -872,23 +872,11 @@ fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
     if facts.pod_count > 0 {
       reasons.push("快照中至少观察到 \{facts.pod_count} 个归属 Pod")
     }
-    for
-      (field, value) in [
-        ("status.readyReplicas", facts.ready),
-        ("status.availableReplicas", facts.available),
-      ] {
-      if value > 0 {
-        reasons.push("Deployment 报告 \{field} = \{value}")
-        refs.push(
-          evidence_ref(
-            source="deployment",
-            resource_kind="Deployment",
-            object_name=facts.name,
-            field_path=field,
-            observed_value="\{value}",
-          ),
-        )
-      }
+    for counter in facts.replica_evidence {
+      reasons.push(
+        "\{counter.resource_kind}/\{counter.object_name} 报告 \{counter.field_path} = \{counter.observed_value}",
+      )
+      refs.push(counter)
     }
   }
   Some({

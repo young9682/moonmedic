@@ -324,6 +324,8 @@ pub fn WorkloadFacts::from_deployment(
   let mut ready = 0
   let mut available = 0
   let mut reported = 0
+  let counters = []
+  let gaps = ownership_gaps.copy()
   let mut conditions : Array[ConditionFact] = []
   if deployment_raw is Object(fields) {
     if fields.get("metadata") is Some(Object(meta)) {
@@ -337,14 +339,16 @@ pub fn WorkloadFacts::from_deployment(
       }
     }
     if fields.get("status") is Some(Object(status)) {
-      ready = int_field(status, "readyReplicas")
-      available = int_field(status, "availableReplicas")
-      reported = int_field(status, "replicas")
+      let counts = read_replica_status(
+        status, "Deployment", name, counters, gaps,
+      )
+      ready = counts.get("readyReplicas").unwrap_or(0)
+      available = counts.get("availableReplicas").unwrap_or(0)
+      reported = replica_lower_bound(counts)
       conditions = conditions_from_json(Json::object(status))
     }
   }
   let uid = object_uid(deployment_raw).filter(fn(uid) { !uid.is_empty() })
-  let gaps = ownership_gaps.copy()
   if uid is None {
     gaps.push("Deployment 缺少 UID，无法按归属过滤 ReplicaSet")
   }
@@ -379,11 +383,11 @@ pub fn WorkloadFacts::from_deployment(
       let mut rs_ready = 0
       let mut rs_conditions : Array[ConditionFact] = []
       if fields.get("status") is Some(Object(status)) {
-        rs_ready = int_field(status, "readyReplicas")
-        rs_reported += rs_ready
-          .max(int_field(status, "replicas"))
-          .max(int_field(status, "availableReplicas"))
-          .to_int64()
+        let counts = read_replica_status(
+          status, "ReplicaSet", rs_name, counters, gaps,
+        )
+        rs_ready = counts.get("readyReplicas").unwrap_or(0)
+        rs_reported += replica_lower_bound(counts).to_int64()
         rs_conditions = conditions_from_json(Json::object(status))
       }
       owned.push({
@@ -395,9 +399,9 @@ pub fn WorkloadFacts::from_deployment(
     }
   }
   if gaps.is_empty() {
-    if reported.max(ready).max(available) > pod_count {
+    if reported > pod_count {
       gaps.push(
-        "观测冲突：Deployment 报告 replicas=\{reported}，readyReplicas=\{ready}，availableReplicas=\{available}，归属列表仅匹配到 \{pod_count} 个 Pod",
+        "观测冲突：Deployment 报告至少 \{reported} 个副本，归属列表仅匹配到 \{pod_count} 个 Pod",
       )
     }
     if rs_reported > pod_count.to_int64() {
@@ -413,6 +417,7 @@ pub fn WorkloadFacts::from_deployment(
     desired,
     ready,
     available,
+    replica_evidence: counters,
     conditions,
     replicasets: owned,
     events,
@@ -426,6 +431,53 @@ pub fn WorkloadFacts::from_deployment(
     quotas_status,
     events_status,
   }
+}
+
+///|
+/// Counts overlap within one controller. Sum lower bounds across owned RS.
+fn replica_lower_bound(counts : Map[String, Int32]) -> Int32 {
+  let mut bound = 0
+  for _, value in counts {
+    bound = bound.max(value)
+  }
+  bound
+}
+
+///|
+fn read_replica_status(
+  status : Map[String, Json],
+  kind : String,
+  name : String,
+  counters : Array[Evidence],
+  gaps : Array[String],
+) -> Map[String, Int32] {
+  let counts : Map[String, Int32] = {}
+  let extra = if kind == "Deployment" {
+    "updatedReplicas"
+  } else {
+    "fullyLabeledReplicas"
+  }
+  for key in ["replicas", "readyReplicas", "availableReplicas", extra] {
+    guard status.get(key) is Some(raw) else { continue }
+    guard raw is Number(value, ..) &&
+      value >= 0.0 &&
+      value <= 2147483647.0 &&
+      value.to_int().to_double() == value else {
+      gaps.push("\{kind}/\{name} status.\{key} 不是有效的非负整数")
+      continue
+    }
+    counts[key] = value.to_int()
+    counters.push(
+      evidence_ref(
+        source=if kind == "Deployment" { "deployment" } else { "replicaset" },
+        resource_kind=kind,
+        object_name=name,
+        field_path="status." + key,
+        observed_value=value.to_int().to_string(),
+      ),
+    )
+  }
+  counts
 }
 
 ///|
