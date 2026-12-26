@@ -408,6 +408,7 @@ fn count_owned_pods(
   }
   let mut count = 0
   let mut non_terminal_count = 0
+  let mut unknown_phase = 0
   for pod in pods {
     guard @rules.object_uid(pod) is Some(uid) &&
       occurrences.get(uid).unwrap_or(0) == 1 else {
@@ -419,13 +420,22 @@ fn count_owned_pods(
       let status = field(pod, "status")
       match field(status, "phase") {
         String("Failed") | String("Succeeded") => break
-        _ => non_terminal_count += 1
+        String("Running") | String("Pending") => non_terminal_count += 1
+        _ =>
+          // Still an owned object. Allow it in the activity ceiling below,
+          // but never rely on it for an exact quota or rollout calculation.
+          unknown_phase += 1
       }
       if field(field(pod, "metadata"), "deletionTimestamp") is Null {
         observations[uid] = observe_replica(observations[uid], status)
       }
       break
     }
+  }
+  if unknown_phase > 0 {
+    gaps.push(
+      "\{unknown_phase} 个归属 Pod 的 status.phase 缺失、未知或无效，无法确认非终态 Pod 数",
+    )
   }
   (count, non_terminal_count, observations, gaps)
 }

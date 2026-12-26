@@ -61,6 +61,32 @@ test "unresolved ReplicaSet identity cannot establish a zero count" {
 }
 
 ///|
+test "missing Pod phase preserves the object but prevents exact quota counts" {
+  let input = @json.parse(
+    (
+      #|{"ns":"prod","target_kind":"Deployment","target_name":"web",
+      #| "deployment":{"metadata":{"uid":"d","name":"web"},"spec":{"replicas":2}},
+      #| "replicasets":[{"metadata":{"uid":"r","ownerReferences":[{"uid":"d"}]}}],
+      #| "pods":[{"metadata":{"uid":"p","ownerReferences":[{"uid":"r"}]},"status":{}}],
+      #| "events":[],"quotas":[]}
+    ),
+  )
+  let result = @core.diagnose(
+    @snapshot.ClusterSnapshot::from_json(input).unwrap(),
+  )
+  let facts = result.workload_facts.unwrap()
+  inspect(facts.pod_observation() is Unknown(1), content="true")
+  inspect(facts.non_terminal_pod_count, content="0")
+  inspect(
+    list_contains(
+      finding_ids(result.diagnosis.findings),
+      "insufficient_evidence",
+    ),
+    content="true",
+  )
+}
+
+///|
 test "UID validation never trims a malformed owner into a match" {
   for uid in ["", " ", "\t", " a", "a b", "a\n"] {
     inspect(@rules.valid_uid(uid), content="false")
@@ -129,7 +155,7 @@ test "Pod event identity rejects mismatches and accepts legacy references" {
 test "foreign workload events are not attributed to the target" {
   let snapshot = @snapshot.ClusterSnapshot::from_json(
     @json.parse(
-      "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"name\":\"payments-api\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},\"replicasets\":[{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},{\"metadata\":{\"name\":\"other-workload-abc\",\"uid\":\"rs-other\",\"ownerReferences\":[{\"uid\":\"dep-other\"}]},\"spec\":{\"replicas\":1},\"status\":{\"readyReplicas\":1}}],\"pods\":[{\"metadata\":{\"name\":\"p1\",\"uid\":\"p1-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}},{\"metadata\":{\"name\":\"p2\",\"uid\":\"p2-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}}],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: other, requested: pods=1, used: pods=5, limited: pods=5\",\"type\":\"Warning\",\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"other-workload-abc\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"5\"}}}]}",
+      "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"name\":\"payments-api\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},\"replicasets\":[{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},{\"metadata\":{\"name\":\"other-workload-abc\",\"uid\":\"rs-other\",\"ownerReferences\":[{\"uid\":\"dep-other\"}]},\"spec\":{\"replicas\":1},\"status\":{\"readyReplicas\":1}}],\"pods\":[{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p1\",\"uid\":\"p1-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}},{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p2\",\"uid\":\"p2-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}}],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: other, requested: pods=1, used: pods=5, limited: pods=5\",\"type\":\"Warning\",\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"other-workload-abc\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"5\"}}}]}",
     ),
   ).unwrap()
   let result = @core.diagnose(snapshot)
