@@ -412,7 +412,7 @@ pub fn WorkloadFacts::from_deployment(
   let mut ready = 0
   let mut available = 0
   let mut reported = 0
-  let mut deployment_observed = false
+  let mut deployment_total_zero = false
   // Without per-RS observations a caller can still supply the non-terminal
   // count. Do not infer readiness from a total.
   let non_terminal = non_terminal_pod_count.unwrap_or(pod_count)
@@ -444,7 +444,7 @@ pub fn WorkloadFacts::from_deployment(
     ready = counts.get("status.readyReplicas").unwrap_or(0)
     available = counts.get("status.availableReplicas").unwrap_or(0)
     reported = replica_lower_bound(counts)
-    deployment_observed = has_status_count(counts)
+    deployment_total_zero = counts.get("status.replicas") is Some(0)
     if fields.get("status") is Some(Object(status)) {
       conditions = conditions_from_json(Json::object(status))
       // Available=True is not a ready count. It only rules out totals below
@@ -453,7 +453,6 @@ pub fn WorkloadFacts::from_deployment(
         conditions
         .iter()
         .any(fn(c) { c.type_ == "Available" && c.status == "True" }) {
-        deployment_observed = true
         match availability_floor(fields, desired) {
           Some(floor) if ready_ceiling < floor =>
             gaps.push(
@@ -479,7 +478,7 @@ pub fn WorkloadFacts::from_deployment(
     gaps.push("Pods 列表: \{pods_status.label()}")
   }
   let mut rs_reported = 0L
-  let mut all_rs_observed = true
+  let mut zero_rs_totals = 0
   let owned : Array[ReplicaSetFact] = []
   for raw in replicasets {
     let belongs = match uid {
@@ -521,15 +520,8 @@ pub fn WorkloadFacts::from_deployment(
       if fields.get("status") is Some(Object(status)) {
         rs_conditions = conditions_from_json(Json::object(status))
       }
-      if !has_status_count(counts) &&
-        !rs_conditions
-        .iter()
-        .any(fn(c) {
-          c.type_ == "ReplicaFailure" &&
-          c.status == "True" &&
-          c.reason == "FailedCreate"
-        }) {
-        all_rs_observed = false
+      if counts.get("status.replicas") is Some(0) {
+        zero_rs_totals += 1
       }
       owned.push({
         name: rs_name,
@@ -540,16 +532,17 @@ pub fn WorkloadFacts::from_deployment(
     }
   }
   if replicasets_status.is_usable() && pods_status.is_usable() {
-    // Empty lists alone cannot distinguish zero from silent loss. Require
-    // workload-wide evidence or corroboration from every owned ReplicaSet.
-    if desired > 0 &&
-      pod_count == 0 &&
-      !deployment_observed &&
-      (owned.is_empty() || !all_rs_observed) &&
+    // Subset counts only establish lower bounds. Neither a condition nor a
+    // rejection can certify an empty workload. A nonempty set of owned RS
+    // must cover every total if the Deployment total is missing.
+    let all_rs_zero = !owned.is_empty() && zero_rs_totals == owned.length()
+    if pod_count == 0 &&
+      !deployment_total_zero &&
+      !all_rs_zero &&
       reported == 0 &&
       rs_reported == 0L {
       gaps.push(
-        "Deployment 与归属 ReplicaSet 缺少可核对的控制器状态，无法确认零 Pod",
+        "控制器状态缺少总副本数佐证：需 Deployment 或全部归属 ReplicaSet 提供 status.replicas 总数，无法确认零 Pod",
       )
     }
     if reported > active {
@@ -589,16 +582,6 @@ pub fn WorkloadFacts::from_deployment(
     quotas_status,
     events_status,
   }
-}
-
-///|
-fn has_status_count(counts : Map[String, Int32]) -> Bool {
-  for key, _ in counts {
-    if key != "spec.replicas" {
-      return true
-    }
-  }
-  false
 }
 
 ///|

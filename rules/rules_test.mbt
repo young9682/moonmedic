@@ -159,7 +159,7 @@ test "quantity parser handles milli, binary and decimal suffixes" {
 ///|
 /// Fixture: Deployment whose ReplicaSet cannot create Pods because the
 /// namespace quota for `pods` is exhausted. No Pod object exists at all.
-const DEPLOYMENT_QUOTA = "{\"metadata\":{\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet has timed out progressing\"}]}}"
+const DEPLOYMENT_QUOTA = "{\"metadata\":{\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet has timed out progressing\"}]}}"
 
 ///|
 const REPLICASET_QUOTA = "{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"pods \\\"payments-api-7d9f6b-x2k9l\\\" is forbidden: exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}"
@@ -243,6 +243,67 @@ test "empty lists require controller evidence before reporting zero" {
       events_status=@snapshot.Empty,
     )
     inspect(facts.pod_missing == (state == "{\"replicas\":0}"), content="true")
+  }
+}
+
+///|
+test "subset zeros, conditions and failed creates cannot certify zero" {
+  for field in ["readyReplicas", "availableReplicas", "updatedReplicas"] {
+    let dep = @json.parse(
+      (
+        $|{"metadata":{"uid":"dep"},"spec":{"replicas":2},"status":{"\{field}":0}}
+      ),
+    )
+    let rs = @json.parse(
+      (
+        #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]},
+        #| "status":{"fullyLabeledReplicas":0,"conditions":[{"type":"ReplicaFailure","status":"True","reason":"FailedCreate"}]}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs],
+      events=[event("FailedCreate", "rejected")],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Available,
+    )
+    inspect(facts.pod_observation() is Unknown(0), content="true")
+  }
+}
+
+///|
+test "only complete zero totals from all owned ReplicaSets can replace the Deployment total" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep"},"spec":{"replicas":2}}
+    ),
+  )
+  let rs = @json.parse(
+    (
+      #|{"metadata":{"uid":"a","ownerReferences":[{"uid":"dep"}]},"status":{"replicas":0}}
+    ),
+  )
+  for status in ["{}", "{\"replicas\":1}", "{\"replicas\":0}"] {
+    let other = @json.parse(
+      (
+        $|{"metadata":{"uid":"b","ownerReferences":[{"uid":"dep"}]},"status":\{status}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs, other],
+      events=[],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Empty,
+    )
+    inspect(
+      (facts.pod_observation() is Zero) == (status == "{\"replicas\":0}"),
+      content="true",
+    )
   }
 }
 

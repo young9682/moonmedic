@@ -679,7 +679,6 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
       failed.push(event)
     }
   }
-  let confidence = if failed.length() > 0 { 0.9 } else { 0.75 }
   let evidence = [
     "owned ReplicaSets = \{facts.replicasets.length()}, Pods owned by them = \{facts.pod_count}",
   ]
@@ -704,9 +703,10 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
     ),
   ]
   for counter in facts.replica_evidence {
-    if counter.resource_kind == "Deployment" {
+    if counter.resource_kind == "Deployment" ||
+      counter.field_path == "status.replicas" {
       evidence.push(
-        "Deployment/\{facts.name} \{counter.field_path} = \{counter.observed_value}",
+        "\{counter.resource_kind}/\{counter.object_name} \{counter.field_path} = \{counter.observed_value}",
       )
       refs.push(counter)
     }
@@ -727,7 +727,8 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
     rule_id: "workload_no_pods",
     title: "快照中工作负载的归属 Pod 数为零",
     detail: "控制器期望 \{facts.desired} 个副本,但其 ReplicaSet 下没有任何 Pod。\{cause_text}优先检查 FailedCreate 事件、ResourceQuota 与 LimitRange。",
-    confidence,
+    // Creation failures explain the cause, not the count.
+    confidence: 0.9,
     evidence,
     evidence_refs: refs,
   })
