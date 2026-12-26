@@ -226,6 +226,27 @@ test "Pod observations distinguish exact totals from lower bounds" {
 }
 
 ///|
+test "empty lists require controller evidence before reporting zero" {
+  for state in ["{}", "{\"observedGeneration\":1}", "{\"replicas\":0}"] {
+    let dep = @json.parse(
+      (
+        $|{"metadata":{"uid":"dep"},"spec":{"replicas":2},"status":\{state}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [],
+      events=[],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Empty,
+    )
+    inspect(facts.pod_missing == (state == "{\"replicas\":0}"), content="true")
+  }
+}
+
+///|
 test "a retained terminal Pod cannot satisfy the Deployment replica count" {
   let dep = @json.parse(
     (
