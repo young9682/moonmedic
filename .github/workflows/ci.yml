@@ -50,7 +50,7 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check offline and API ownership, availability and replica count combinations
+      - name: Check offline and API ownership, readiness, terminal Pods and missing observations
         run: |
           set -euo pipefail
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then

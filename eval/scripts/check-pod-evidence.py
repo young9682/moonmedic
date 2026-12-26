@@ -352,7 +352,64 @@ def terminal_quota():
             print(f"PASS {label}")
 
 
+def terminal_combinations():
+    # Keep the controller counters and quota unchanged when dropping a live Pod.
+    for phase in ("Failed", "Succeeded"):
+        prefix = "terminal-" + phase.lower()
+        for scenario in ("e02", "healthy"):
+            base = fixture("e02-quota-partial-pods") if scenario == "e02" else known_ready_snapshot()
+            if scenario == "healthy":
+                base.update(events=[], quotas=[])
+                second = copy.deepcopy(base["pods"][0])
+                second["metadata"].update(uid="second", name="second")
+                base["pods"].append(second)
+                for obj in (base["deployment"], base["replicasets"][0]):
+                    obj["status"] = {"replicas": 2, "readyReplicas": 2, "availableReplicas": 2}
+            old = copy.deepcopy(base["pods"][0])
+            old["metadata"].update(name="old", uid="old")
+            old["status"] = {"phase": phase}
+            for mode in ("lost", "truncated", "complete"):
+                case = copy.deepcopy(base)
+                if mode != "complete":
+                    case["pods"].pop()
+                case["pods"].append(old)
+                if mode == "truncated":
+                    case["data_status"]["pods"] = {"state": "truncated", "seen": len(case["pods"])}
+                expected = {"complete": "positive", "lost": "观测冲突", "truncated": "truncated"}[mode]
+                yield f"{prefix}-{scenario}-{mode}", case, expected
+
+        # The condition alone imposes a floor, even without any numeric status.
+        case = known_ready_snapshot()
+        case["deployment"]["status"] = {"conditions": [{"type": "Available", "status": "True"}]}
+        case["replicasets"][0]["status"] = {}
+        case["pods"].append(old)
+        yield prefix + "-condition", case, "Available=True"
+
+    # Cross-check readiness independently of phase and total Pod count.
+    for status in ("False", "Unknown", "omitted"):
+        case = known_ready_snapshot()
+        if status == "omitted":
+            case["pods"][0]["status"].pop("conditions")
+        else:
+            case["pods"][0]["status"]["conditions"][0]["status"] = status
+        yield "readiness-" + status.lower(), case, "positive" if status == "omitted" else "观测冲突"
+
+    case = known_ready_snapshot()
+    case["pods"][0]["metadata"]["deletionTimestamp"] = "2026-11-17T16:10:00Z"
+    yield "readiness-deleting", case, "观测冲突"
+
+    # A surplus Ready Pod in another RS must not conceal the missing replica.
+    case = known_ready_snapshot()
+    other = copy.deepcopy(case["replicasets"][0])
+    other["metadata"].update(name="other-rs", uid="other-rs")
+    other["status"] = {}
+    case["replicasets"].append(other)
+    case["pods"][0]["metadata"]["ownerReferences"][0].update(name="other-rs", uid="other-rs")
+    yield "readiness-wrong-rs", case, "观测冲突"
+
+
 def combination_cases():
+    yield from terminal_combinations()
     # A healthy two-Pod workload with its last Available condition intact.
     base = known_ready_snapshot()
     dep = base["deployment"]
@@ -446,6 +503,16 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if "-terminal-" in label or "-readiness-" in label:
+        assert "workload_no_pods" not in result and "[workload_no_pods]" not in markdown, label
+        if "-e02-" in label:
+            quota = result["quota_exceeded"]
+            if expected == "positive":
+                assert "hard ≥2" in quota["detail"] and "hard ≥2" in markdown, label
+                refs = {r["field_path"]: r["observed_value"] for r in quota["evidence_refs"]}
+                assert (refs["owned_pod_count"], refs["owned_non_terminal_pod_count"]) == ("2", "1")
+            else:
+                assert "hard ≥" not in markdown, label
     if responses is None:
         save_evidence(label, case, report, markdown)
     else:
