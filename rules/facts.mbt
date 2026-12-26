@@ -391,7 +391,9 @@ fn availability_floor(fields : Map[String, Json], desired : Int32) -> Int32? {
 /// Build workload facts by walking Deployment -> ReplicaSet -> Pod count.
 /// `pod_count` is the number of Pods whose ownerReference points at any of
 /// the owned ReplicaSets. The count is exact only when pod_count_gaps is empty.
-/// Callers supplying only a total retain the legacy quota estimate.
+/// Optional terminating counts use RS UIDs and exclude terminal Pods.
+/// A positive controller count must be corroborated even if the caller
+/// omitted the map. Never infer deletion from a total or readiness.
 pub fn WorkloadFacts::from_deployment(
   deployment_raw : Json,
   replicasets : Array[Json],
@@ -400,6 +402,7 @@ pub fn WorkloadFacts::from_deployment(
   pod_count~ : Int32,
   non_terminal_pod_count? : Int32,
   observations_by_rs? : Map[String, ReplicaObservation],
+  terminating_by_rs~ : Map[String, Int32] = Map([]),
   pods_status~ : ListStatus,
   events_status~ : ListStatus,
   replicasets_status~ : ListStatus = Available,
@@ -413,6 +416,7 @@ pub fn WorkloadFacts::from_deployment(
   let mut available = 0
   let mut reported = 0
   let mut deployment_total_zero = false
+  let mut deployment_terminating = 0
   // Without per-RS observations a caller can still supply the non-terminal
   // count. Do not infer readiness from a total.
   let non_terminal = non_terminal_pod_count.unwrap_or(pod_count)
@@ -444,6 +448,9 @@ pub fn WorkloadFacts::from_deployment(
     ready = counts.get("status.readyReplicas").unwrap_or(0)
     available = counts.get("status.availableReplicas").unwrap_or(0)
     reported = replica_lower_bound(counts)
+    deployment_terminating = counts
+      .get("status.terminatingReplicas")
+      .unwrap_or(0)
     deployment_total_zero = counts.get("status.replicas") is Some(0)
     if fields.get("status") is Some(Object(status)) {
       conditions = conditions_from_json(Json::object(status))
@@ -477,6 +484,7 @@ pub fn WorkloadFacts::from_deployment(
   if !pods_status.is_usable() {
     gaps.push("Pods 列表: \{pods_status.label()}")
   }
+  let mut terminating = 0L
   let mut rs_reported = 0L
   let mut zero_rs_totals = 0
   let mut rs_desired = 0L
@@ -501,6 +509,20 @@ pub fn WorkloadFacts::from_deployment(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )
       rs_desired += counts.get("spec.replicas").unwrap_or(0).to_int64()
+      let deleting = match object_uid(raw) {
+        Some(id) => terminating_by_rs.get(id).unwrap_or(0)
+        None => 0
+      }
+      terminating += deleting.to_int64()
+      if replicasets_status.is_usable() && pods_status.is_usable() {
+        check_terminating(
+          "ReplicaSet",
+          rs_name,
+          counts.get("status.terminatingReplicas").unwrap_or(0),
+          deleting.to_int64(),
+          gaps,
+        )
+      }
       let rs_min = replica_lower_bound(counts)
       rs_reported += rs_min.to_int64()
       if observations_by_rs is Some(observations) &&
@@ -534,6 +556,9 @@ pub fn WorkloadFacts::from_deployment(
     }
   }
   if replicasets_status.is_usable() && pods_status.is_usable() {
+    check_terminating(
+      "Deployment", name, deployment_terminating, terminating, gaps,
+    )
     // Subset counts only establish lower bounds. Neither a condition nor a
     // rejection can certify an empty workload. A nonempty set of owned RS
     // must cover every total if the Deployment total is missing.
@@ -597,11 +622,27 @@ pub fn WorkloadFacts::from_deployment(
 }
 
 ///|
+/// Deleting Pods are still objects but do not satisfy active replica counts.
+fn check_terminating(
+  kind : String,
+  name : String,
+  reported : Int32,
+  seen : Int64,
+  gaps : Array[String],
+) -> Unit {
+  if reported.to_int64() > seen {
+    gaps.push(
+      "观测冲突：\{kind}/\{name} 报告 status.terminatingReplicas = \{reported}，仅观察到 \{seen} 个正在删除的非终态 Pod",
+    )
+  }
+}
+
+///|
 /// Counts overlap within one controller. Sum lower bounds across owned RS.
 fn replica_lower_bound(counts : Map[String, Int32]) -> Int32 {
   let mut bound = 0
   for key, value in counts {
-    if key != "spec.replicas" {
+    if key != "spec.replicas" && key != "status.terminatingReplicas" {
       bound = bound.max(value)
     }
   }
@@ -625,7 +666,13 @@ fn read_replica_counts(
   for
     (section, keys) in [
       ("spec", ["replicas"]),
-      ("status", ["replicas", "readyReplicas", "availableReplicas", extra]),
+      (
+        "status",
+        [
+          "replicas", "readyReplicas", "availableReplicas", "terminatingReplicas",
+          extra,
+        ],
+      ),
     ] {
     guard fields.get(section) is Some(container) else { continue }
     guard container is Object(values) else {

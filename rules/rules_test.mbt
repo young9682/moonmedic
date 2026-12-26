@@ -334,6 +334,39 @@ test "an RS zero requires sufficient desired coverage when the Deployment total 
 }
 
 ///|
+test "terminating counts need matching evidence per RS and never increase active counts" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep"},"spec":{"replicas":1},"status":{"replicas":0,"terminatingReplicas":1}}
+    ),
+  )
+  let rs = @json.parse(
+    (
+      #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0,"terminatingReplicas":1}}
+    ),
+  )
+  for id in ["rs", "foreign"] {
+    let deleting : Map[String, Int32] = Map([])
+    deleting[id] = 1
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs],
+      events=[],
+      quotas=[],
+      pod_count=1,
+      observations_by_rs={ "rs": { active: 0, ready: 0, unknown: 0, } },
+      terminating_by_rs=deleting,
+      pods_status=@snapshot.Available,
+      events_status=@snapshot.Empty,
+    )
+    inspect(
+      (facts.pod_observation() is Positive(1)) == (id == "rs"),
+      content="true",
+    )
+  }
+}
+
+///|
 test "a retained terminal Pod cannot satisfy the Deployment replica count" {
   let dep = @json.parse(
     (

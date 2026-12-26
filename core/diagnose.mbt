@@ -64,9 +64,11 @@ fn diagnose_workload(
       []
     },
   )
+  let terminating_by_rs : Map[String, Int32] = Map([])
   let (pod_count, non_terminal_pod_count, observations_by_rs, ownership_gaps) = count_owned_pods(
     scoped_replicasets,
     snapshot.pods,
+    terminating_by_rs,
   )
   check_owner_chains(snapshot.replicasets, snapshot.pods, ownership_gaps)
   let deployment_status_known = snapshot.deployment is Some(raw) &&
@@ -108,6 +110,7 @@ fn diagnose_workload(
         pod_count~,
         non_terminal_pod_count~,
         observations_by_rs~,
+        terminating_by_rs~,
         ownership_gaps~,
         replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
@@ -375,6 +378,7 @@ fn observe_replica(
 fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
+  terminating_by_rs : Map[String, Int32],
 ) -> (Int32, Int32, Map[String, @rules.ReplicaObservation], Array[String]) {
   let observations : Map[String, @rules.ReplicaObservation] = Map([])
   let uids : Array[String] = []
@@ -426,8 +430,18 @@ fn count_owned_pods(
           // but never rely on it for an exact quota or rollout calculation.
           unknown_phase += 1
       }
-      if field(field(pod, "metadata"), "deletionTimestamp") is Null {
-        observations[uid] = observe_replica(observations[uid], status)
+      match field(field(pod, "metadata"), "deletionTimestamp") {
+        Null => observations[uid] = observe_replica(observations[uid], status)
+        String(ts) if !ts.is_empty() =>
+          // Terminal Pods were excluded above. Unknown phases cannot
+          // corroborate a terminating count, even with a timestamp.
+          match field(status, "phase") {
+            String("Pending") | String("Running") =>
+              terminating_by_rs[uid] = terminating_by_rs.get(uid).unwrap_or(0) +
+                1
+            _ => ()
+          }
+        _ => gaps.push("归属 Pod 的 metadata.deletionTimestamp 无效")
       }
       break
     }
