@@ -36,6 +36,9 @@ for rule_id, spec in expected.get("expect_findings", {}).items():
     for field in ("layer", "confidence"):
         if field in spec and finding.get(field) != spec[field]:
             failures.append(f"{rule_id}: {field} 期望 {spec[field]!r}，实际 {finding.get(field)!r}")
+    for needle in spec.get("evidence_contains", []):
+        if needle not in "\n".join(finding.get("evidence", [])):
+            failures.append(f"{rule_id}: 证据缺少 {needle!r}")
     detail = finding.get("detail", "")
     for needle in spec.get("detail_contains", []):
         if needle not in detail:

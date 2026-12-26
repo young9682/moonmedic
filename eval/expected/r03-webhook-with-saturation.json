@@ -1,5 +1,6 @@
 {
   "forbid_rule_ids": [
+    "workload_no_pods",
     "quota_exceeded",
     "limitrange_reject"
   ],
@@ -14,8 +15,9 @@
         }
       ]
     },
-    "workload_no_pods": {
-      "layer": "symptom"
+    "insufficient_evidence": {
+      "layer": "insufficient",
+      "evidence_contains": ["status.replicas"]
     },
     "quota_at_capacity": {
       "layer": "related",
