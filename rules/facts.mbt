@@ -479,6 +479,7 @@ pub fn WorkloadFacts::from_deployment(
   }
   let mut rs_reported = 0L
   let mut zero_rs_totals = 0
+  let mut rs_desired = 0L
   let owned : Array[ReplicaSetFact] = []
   for raw in replicasets {
     let belongs = match uid {
@@ -499,6 +500,7 @@ pub fn WorkloadFacts::from_deployment(
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )
+      rs_desired += counts.get("spec.replicas").unwrap_or(0).to_int64()
       let rs_min = replica_lower_bound(counts)
       rs_reported += rs_min.to_int64()
       if observations_by_rs is Some(observations) &&
@@ -536,6 +538,16 @@ pub fn WorkloadFacts::from_deployment(
     // rejection can certify an empty workload. A nonempty set of owned RS
     // must cover every total if the Deployment total is missing.
     let all_rs_zero = !owned.is_empty() && zero_rs_totals == owned.length()
+    // Losing an entire old RS can leave only a new RS with zero Pods.
+    // A shortfall is inconclusive even when it reflects a legitimate rollout.
+    if pod_count == 0 &&
+      !deployment_total_zero &&
+      all_rs_zero &&
+      rs_desired < desired.to_int64() {
+      gaps.push(
+        "归属 ReplicaSet 期望副本合计 \{rs_desired}，未覆盖 Deployment 目标 \{desired}，无法确认零 Pod",
+      )
+    }
     if pod_count == 0 &&
       !deployment_total_zero &&
       !all_rs_zero &&

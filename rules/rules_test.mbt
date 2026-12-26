@@ -282,13 +282,13 @@ test "only complete zero totals from all owned ReplicaSets can replace the Deplo
   )
   let rs = @json.parse(
     (
-      #|{"metadata":{"uid":"a","ownerReferences":[{"uid":"dep"}]},"status":{"replicas":0}}
+      #|{"metadata":{"uid":"a","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0}}
     ),
   )
   for status in ["{}", "{\"replicas\":1}", "{\"replicas\":0}"] {
     let other = @json.parse(
       (
-        $|{"metadata":{"uid":"b","ownerReferences":[{"uid":"dep"}]},"status":\{status}}
+        $|{"metadata":{"uid":"b","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":\{status}}
       ),
     )
     let facts = @rules.WorkloadFacts::from_deployment(
@@ -304,6 +304,32 @@ test "only complete zero totals from all owned ReplicaSets can replace the Deplo
       (facts.pod_observation() is Zero) == (status == "{\"replicas\":0}"),
       content="true",
     )
+  }
+}
+
+///|
+test "an RS zero requires sufficient desired coverage when the Deployment total is absent" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep"},"spec":{"replicas":3}}
+    ),
+  )
+  for desired in [0, 1, 2, 3, 4] {
+    let rs = @json.parse(
+      (
+        $|{"metadata":{"uid":"new","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":\{desired}},"status":{"replicas":0}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs],
+      events=[],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Empty,
+    )
+    inspect((facts.pod_observation() is Zero) == (desired >= 3), content="true")
   }
 }
 
