@@ -408,7 +408,58 @@ def terminal_combinations():
     yield "readiness-wrong-rs", case, "观测冲突"
 
 
+def missing_state_cases():
+    # Lose both Ready Pods without a continuation marker. A missing status
+    # envelope and an empty object must not turn into observed zero counts.
+    base = known_ready_snapshot()
+    base.update(events=[], quotas=[], pods=[])
+    base.pop("data_status", None)
+    for obj in (base["deployment"], base["replicasets"][0]):
+        obj["status"] = {"replicas": 2, "readyReplicas": 2}
+    for dep in ("missing", "empty", "intact"):
+        for rs in ("missing", "empty", "intact", "absent"):
+            case = copy.deepcopy(base)
+            for shape, obj in ((dep, case["deployment"]), (rs, case["replicasets"][0])):
+                if shape == "missing":
+                    obj.pop("status")
+                elif shape == "empty":
+                    obj["status"] = {}
+                elif shape == "absent":
+                    case["replicasets"] = []
+            reason = "观测冲突" if "intact" in (dep, rs) else "控制器状态"
+            yield f"controller-{dep}-{rs}", case, reason
+
+    for name in ("deployment", "rs"):
+        case = copy.deepcopy(base)
+        case["deployment"]["status"] = {"replicas": 0} if name == "deployment" else {}
+        case["replicasets"][0]["status"] = {"replicas": 0} if name == "rs" else {}
+        yield "controller-zero-" + name, case, "zero"
+
+    for scenario in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
+        for name, status in (
+            ("absent", None), ("missing", {}), ("null", {"phase": None}),
+            ("unknown", {"phase": "Unknown"}), ("invalid", {"phase": "Fail"}),
+            ("failed", {"phase": "Failed"}), ("succeeded", {"phase": "Succeeded"}),
+        ):
+            case = fixture(scenario)
+            rs = case["replicasets"][0]["metadata"]
+            pod = {"metadata": {
+                "uid": "old", "name": "old", "namespace": case["ns"],
+                "ownerReferences": [{"kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
+            }}
+            if status is not None:
+                pod["status"] = status
+            case["pods"].append(pod)
+            expected = "positive" if name in ("failed", "succeeded") else "status.phase"
+            yield f"phase-{scenario[:3]}-{name}", case, expected
+
+    case = fixture("rollout-a-full")
+    case["pods"][0]["status"].pop("phase")
+    yield "missing-rollout-phase", case, "status.phase"
+
+
 def combination_cases():
+    yield from missing_state_cases()
     yield from terminal_combinations()
     # A healthy two-Pod workload with its last Available condition intact.
     base = known_ready_snapshot()
@@ -438,8 +489,9 @@ def combination_cases():
                     expected = "断链"
                 elif status == "available":
                     expected = "Available=True"
+                elif status == "missing":
+                    expected = "控制器状态"
                 else:
-                    # An intact RS and a complete empty Pod list with no contrary signal.
                     expected = "zero"
                 yield f"{status}-{source}-{state}", case, expected
 
@@ -503,6 +555,13 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if "-phase-e0" in label:
+        quota = result["quota_exceeded"]
+        assert "[quota_exceeded]" in markdown and "workload_no_pods" not in result, label
+        if expected == "positive":
+            assert "hard ≥2" in quota["detail"] and "hard ≥2" in markdown, label
+        else:
+            assert "hard ≥" not in markdown and "至少观察到" in markdown, label
     if "-terminal-" in label or "-readiness-" in label:
         assert "workload_no_pods" not in result and "[workload_no_pods]" not in markdown, label
         if "-e02-" in label:
