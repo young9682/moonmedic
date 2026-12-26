@@ -50,7 +50,7 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check offline and API ownership, controller status loss, readiness and missing Pod phase
+      - name: Check zero-Pod invariants, ownership, status loss and phase through snapshots and HTTP
         run: |
           set -euo pipefail
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then

@@ -461,7 +461,69 @@ def missing_state_cases():
     yield "missing-rollout-phase", case, "status.phase"
 
 
+def zero_evidence_cases():
+    # 1. Remove independent observations from the same partly Ready workload.
+    # None of the subsets may turn silent loss into a stronger count claim.
+    ready = known_ready_snapshot()
+    ready["deployment"]["status"]["unavailableReplicas"] = 1
+    yield "loss-ready", ready, "positive"
+    for dep_total in (True, False):
+        for rs_total in (True, False):
+            case = copy.deepcopy(ready)
+            case["pods"] = []
+            for obj, keep in ((case["deployment"], dep_total), (case["replicasets"][0], rs_total)):
+                if not keep:
+                    obj["status"] = {"conditions": obj["status"]["conditions"]}
+            reason = "观测冲突" if dep_total or rs_total else "status.replicas"
+            yield f"loss-empty-{int(dep_total)}{int(rs_total)}", case, reason
+
+    # 2. Failures explain rejection, independently of the workload count.
+    # Vary the event and RS condition separately, with and without a true zero.
+    source = fixture("e01-quota-zero-pods")
+    for total in (False, True):
+        for condition in (False, True):
+            for event in (False, True):
+                case = copy.deepcopy(source)
+                case["deployment"]["status"] = {}
+                status = case["replicasets"][0]["status"]
+                if not total:
+                    status.pop("replicas")
+                if not condition:
+                    status.pop("conditions")
+                if not event:
+                    case["events"] = []
+                name = f"reject-{int(total)}-{int(condition)}{int(event)}"
+                yield name, case, "zero" if total else "status.replicas"
+
+    # 3. Even together, subset counters at zero cannot establish an empty
+    # rollout. A single RS total does not cover the other RS either.
+    rollout = fixture("rollout-a-full")
+    rollout.setdefault("limit_ranges", [])
+    rollout["deployment"]["status"]["updatedReplicas"] = 0
+    yield "subset-live-old", rollout, "positive"
+    base = copy.deepcopy(rollout)
+    base["pods"] = []
+    base["deployment"]["status"] = {}
+    for rs in base["replicasets"]:
+        rs["status"] = {}
+    for owner, obj, extra in (("dep", base["deployment"], "updatedReplicas"),
+                              ("rs", base["replicasets"][1], "fullyLabeledReplicas")):
+        for key in ("readyReplicas", "availableReplicas", extra):
+            obj["status"] = {key: 0}
+            yield f"subset-{owner}-{key}", copy.deepcopy(base), "status.replicas"
+            obj["status"] = {}
+    base["deployment"]["status"] = {"updatedReplicas": 0, "readyReplicas": 0, "availableReplicas": 0}
+    for rs in base["replicasets"]:
+        rs["status"] = {"fullyLabeledReplicas": 0, "readyReplicas": 0, "availableReplicas": 0}
+    yield "subset-combined", copy.deepcopy(base), "status.replicas"
+    base["replicasets"][0]["status"]["replicas"] = 0
+    yield "subset-new-only", copy.deepcopy(base), "status.replicas"
+    base["replicasets"][1]["status"]["replicas"] = 0
+    yield "subset-all-totals", base, "zero"
+
+
 def combination_cases():
+    yield from zero_evidence_cases()
     yield from missing_state_cases()
     yield from terminal_combinations()
     # A healthy two-Pod workload with its last Available condition intact.
@@ -507,7 +569,10 @@ def combination_cases():
         case = copy.deepcopy(base)
         case["pods"] = []
         case["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = limit
-        yield f"allow-zero-{str(limit).replace('%', 'pct')}", case, "zero"
+        label = str(limit).replace("%", "pct")
+        yield "allow-zero-" + label, copy.deepcopy(case), "status.replicas"
+        case["replicasets"][0]["status"] = {"replicas": 0}
+        yield "allow-zero-total-" + label, case, "zero"
 
     for target in ("deployment", "rs", "rs-owner", "pod", "pod-owner"):
         case = copy.deepcopy(base)
@@ -549,6 +614,12 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         assert "insufficient_evidence" not in result, (label, result.keys())
         assert ("workload_no_pods" in result) == (expected == "zero"), label
         assert ("[workload_no_pods]" in markdown) == (expected == "zero"), label
+        if expected == "zero":
+            totals = [r for r in result["workload_no_pods"]["evidence_refs"]
+                      if r["field_path"] == "status.replicas" and r["observed_value"] == "0"]
+            assert totals, label
+            if label.endswith("subset-all-totals"):
+                assert {r["object_name"] for r in totals} == {"new", "old"}, label
         if label.endswith("quota-zero"):
             assert "quota_exceeded" in result, label
     else:
@@ -558,6 +629,22 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if "-loss-" in label:
+        assert "quota_exceeded" in result and "replicaset_create_failed" in result, label
+        if expected == "positive":
+            assert "hard ≥2" in result["quota_exceeded"]["detail"], label
+        else:
+            assert "hard ≥" not in markdown, label
+    if "-reject-" in label:
+        has_failure = not label.endswith("-00")
+        assert ("replicaset_create_failed" in result) == has_failure, label
+        assert ("quota_exceeded" in result) == has_failure, label
+        if expected == "zero":
+            assert result["workload_no_pods"]["confidence"] == 0.9, label
+        else:
+            assert "hard ≥" not in markdown, label
+    if label.endswith("subset-live-old"):
+        assert "rollout_blocked" in result, label
     if "-phase-e0" in label:
         quota = result["quota_exceeded"]
         assert "[quota_exceeded]" in markdown and "workload_no_pods" not in result, label
