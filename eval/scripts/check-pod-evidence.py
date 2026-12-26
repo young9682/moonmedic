@@ -518,11 +518,86 @@ def zero_evidence_cases():
     yield "subset-combined", copy.deepcopy(base), "status.replicas"
     base["replicasets"][0]["status"]["replicas"] = 0
     yield "subset-new-only", copy.deepcopy(base), "status.replicas"
+    # Deleting the entire old RS must not increase the certainty of zero.
+    lost = copy.deepcopy(base)
+    lost["replicasets"].pop()
+    yield "coverage-lost-old", lost, "未覆盖"
+    for n in (2, 3, 4):
+        case = copy.deepcopy(lost)
+        case["replicasets"][0]["spec"]["replicas"] = n
+        yield f"coverage-desired-{n}", case, "未覆盖" if n < 3 else "zero"
+    case = copy.deepcopy(lost)
+    case["replicasets"][0]["spec"].pop("replicas")
+    yield "coverage-no-rs-desired", case, "未覆盖"
+    case = copy.deepcopy(lost)
+    case["deployment"]["status"]["replicas"] = 0
+    yield "coverage-deployment-total", case, "zero"
+    case = copy.deepcopy(base)
+    case["replicasets"][1]["metadata"]["ownerReferences"][0]["uid"] = "foreign"
+    yield "coverage-foreign", case, "未覆盖"
+    for source in ("replicasets", "pods"):
+        case = copy.deepcopy(lost)
+        case["data_status"] = {source: {"state": "truncated", "seen": len(case[source])}}
+        yield "coverage-truncated-" + source, case, "truncated"
     base["replicasets"][1]["status"]["replicas"] = 0
     yield "subset-all-totals", base, "zero"
 
 
+def terminating_cases():
+    # Keep the 1/1 quota and actual rejection from E02, remove active counts.
+    base = fixture("e02-quota-partial-pods")
+    base["pods"][0]["metadata"]["deletionTimestamp"] = "2026-11-17T16:10:00Z"
+    for obj in (base["deployment"], base["replicasets"][0]):
+        obj["status"] = {"replicas": 0, "terminatingReplicas": 1}
+    for source in ("deployment", "rs", "both"):
+        case = copy.deepcopy(base)
+        if source == "deployment":
+            case["replicasets"][0]["status"].pop("terminatingReplicas")
+        if source == "rs":
+            case["deployment"]["status"].pop("terminatingReplicas")
+        yield "deleting-present-" + source, copy.deepcopy(case), "positive"
+        case["pods"] = []
+        yield "deleting-lost-" + source, case, "status.terminatingReplicas"
+
+    for mode in ("Failed", "Succeeded", "active", "running", "wrong-rs", "extra", "truncated"):
+        case = copy.deepcopy(base)
+        pod = case["pods"][0]
+        expected = "status.terminatingReplicas"
+        if mode in ("Failed", "Succeeded"):
+            pod["status"]["phase"] = mode
+        elif mode == "active":
+            pod["metadata"].pop("deletionTimestamp")
+        elif mode == "running":
+            pod["status"]["phase"] = "Running"
+            expected = "positive"
+        elif mode == "wrong-rs":
+            # The Deployment total matches. The reporting RS is still short.
+            other = copy.deepcopy(case["replicasets"][0])
+            other["metadata"].update(uid="other", name="other")
+            other["status"] = {"replicas": 0}
+            case["replicasets"].append(other)
+            pod["metadata"]["ownerReferences"][0].update(uid="other", name="other")
+        elif mode == "extra":
+            case["deployment"]["status"]["terminatingReplicas"] = 2
+        else:
+            case["pods"] = []
+            case["data_status"]["pods"] = {"state": "truncated", "seen": 0}
+            expected = "truncated"
+        yield "deleting-" + mode.lower(), case, expected
+
+    for name, value in (("negative", -1), ("fraction", 0.5), ("string", "1"), ("overflow", 2147483648)):
+        case = copy.deepcopy(base)
+        case["replicasets"][0]["status"]["terminatingReplicas"] = value
+        yield "deleting-invalid-" + name, case, "status.terminatingReplicas"
+
+    # A positive terminating count is independent of workload-wide replicas=0.
+    case = fixture("e01-quota-zero-pods")
+    case["deployment"]["status"].update(replicas=0, terminatingReplicas=1)
+    yield "deleting-direct-zero", case, "status.terminatingReplicas"
+
+
 def combination_cases():
+    yield from terminating_cases()
     yield from zero_evidence_cases()
     yield from missing_state_cases()
     yield from terminal_combinations()
@@ -629,6 +704,21 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if "-coverage-" in label and expected == "未覆盖":
+        refs = result["insufficient_evidence"]["evidence_refs"]
+        assert any(r["field_path"] == "spec.replicas" and r["resource_kind"] == "Deployment"
+                   and r["observed_value"] == "3" for r in refs), label
+    if "-deleting-" in label:
+        quota = result["quota_exceeded"]
+        assert "[quota_exceeded]" in markdown and "workload_no_pods" not in result, label
+        if expected == "positive":
+            assert "hard ≥2" in quota["detail"] and "hard ≥2" in markdown, label
+        else:
+            assert "hard ≥" not in markdown, label
+        if expected == "status.terminatingReplicas" and "-invalid-" not in label:
+            refs = result["insufficient_evidence"]["evidence_refs"]
+            assert any(r["field_path"] == expected and r["observed_value"] in ("1", "2")
+                       for r in refs), label
     if "-loss-" in label:
         assert "quota_exceeded" in result and "replicaset_create_failed" in result, label
         if expected == "positive":
