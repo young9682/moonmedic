@@ -454,6 +454,9 @@ def missing_state_cases():
             yield f"phase-{scenario[:3]}-{name}", case, expected
 
     case = fixture("rollout-a-full")
+    # The rollout fixture omits this optional collection. Serve a complete
+    # empty list so phase loss is the only fault on the HTTP path.
+    case.setdefault("limit_ranges", [])
     case["pods"][0]["status"].pop("phase")
     yield "missing-rollout-phase", case, "status.phase"
 
@@ -637,7 +640,15 @@ def api_pages():
         def log_message(self, *_):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler) as server:
+    class CheckedServer(ThreadingHTTPServer):
+        daemon_threads = False
+        handler_failed = False
+
+        def handle_error(self, request, client_address):
+            self.handler_failed = True
+            super().handle_error(request, client_address)
+
+    with CheckedServer(("127.0.0.1", 0), ApiHandler) as server:
         server.summary_requests = 0
         server.deployment_status = 200
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -710,6 +721,8 @@ def api_pages():
         finally:
             server.shutdown()
             thread.join()
+    # server_close has joined all request threads, including failed handlers.
+    assert not server.handler_failed, "unexpected exception in controlled API"
 
 
 if __name__ == "__main__":
