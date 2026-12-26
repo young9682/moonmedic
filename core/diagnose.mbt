@@ -64,7 +64,7 @@ fn diagnose_workload(
       []
     },
   )
-  let (pod_count, non_terminal_pod_count, ownership_gaps) = count_owned_pods(
+  let (pod_count, non_terminal_pod_count, observations_by_rs, ownership_gaps) = count_owned_pods(
     scoped_replicasets,
     snapshot.pods,
   )
@@ -107,6 +107,7 @@ fn diagnose_workload(
         quotas~,
         pod_count~,
         non_terminal_pod_count~,
+        observations_by_rs~,
         ownership_gaps~,
         replicasets_status=snapshot.replicasets_status,
         pods_status=snapshot.pods_status,
@@ -344,17 +345,45 @@ fn check_owner_chains(
 }
 
 ///|
+/// A missing Ready condition in a legacy snapshot does not imply False.
+fn observe_replica(
+  previous : @rules.ReplicaObservation,
+  status : Json,
+) -> @rules.ReplicaObservation {
+  let active = previous.active + 1
+  let ready = previous.ready
+  let unknown = previous.unknown
+  if field(status, "conditions") is Array(conditions) {
+    for condition in conditions {
+      if field(condition, "type") == Json::string("Ready") {
+        match field(condition, "status") {
+          String("True") => return { active, ready: ready + 1, unknown, }
+          String("False") | String("Unknown") =>
+            return { active, ready, unknown, }
+          _ => break
+        }
+      }
+    }
+  }
+  { active, ready, unknown: unknown + 1, }
+}
+
+///|
 /// Count all owned Pod objects for the zero-Pod rule and non-terminal Pods
 /// for estimates based on the Kubernetes `pods` quota. Only records with a
 /// unique UID establish an observed minimum. Other records degrade the count.
 fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
-) -> (Int32, Int32, Array[String]) {
+) -> (Int32, Int32, Map[String, @rules.ReplicaObservation], Array[String]) {
+  let observations : Map[String, @rules.ReplicaObservation] = Map([])
   let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
-      Some(uid) => uids.push(uid)
+      Some(uid) => {
+        uids.push(uid)
+        observations[uid] = { active: 0, ready: 0, unknown: 0, }
+      }
       _ => ()
     }
   }
@@ -384,22 +413,21 @@ fn count_owned_pods(
       occurrences.get(uid).unwrap_or(0) == 1 else {
       continue
     }
-    let mut owned = false
     for uid in uids {
-      if @rules.owned_by_uid(pod, uid) {
-        owned = true
-        break
+      guard @rules.owned_by_uid(pod, uid) else { continue }
+      count += 1
+      let status = field(pod, "status")
+      match field(status, "phase") {
+        String("Failed") | String("Succeeded") => break
+        _ => non_terminal_count += 1
       }
-    }
-    if owned {
-      count = count + 1
-      match field(field(pod, "status"), "phase") {
-        String("Failed") | String("Succeeded") => ()
-        _ => non_terminal_count = non_terminal_count + 1
+      if field(field(pod, "metadata"), "deletionTimestamp") is Null {
+        observations[uid] = observe_replica(observations[uid], status)
       }
+      break
     }
   }
-  (count, non_terminal_count, gaps)
+  (count, non_terminal_count, observations, gaps)
 }
 
 ///|

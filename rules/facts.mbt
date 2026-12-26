@@ -399,6 +399,7 @@ pub fn WorkloadFacts::from_deployment(
   quotas~ : Array[QuotaFact],
   pod_count~ : Int32,
   non_terminal_pod_count? : Int32,
+  observations_by_rs? : Map[String, ReplicaObservation],
   pods_status~ : ListStatus,
   events_status~ : ListStatus,
   replicasets_status~ : ListStatus = Available,
@@ -411,6 +412,22 @@ pub fn WorkloadFacts::from_deployment(
   let mut ready = 0
   let mut available = 0
   let mut reported = 0
+  // Without per-RS observations a caller can still supply the non-terminal
+  // count. Do not infer readiness from a total.
+  let non_terminal = non_terminal_pod_count.unwrap_or(pod_count)
+  let mut active = non_terminal
+  let mut observed_ready = 0
+  let mut unknown_ready = non_terminal
+  if observations_by_rs is Some(observations) {
+    active = 0
+    unknown_ready = 0
+    for _, obs in observations {
+      active += obs.active
+      observed_ready += obs.ready
+      unknown_ready += obs.unknown
+    }
+  }
+  let ready_ceiling = observed_ready + unknown_ready
   let counters = []
   let gaps = ownership_gaps.copy()
   let mut conditions : Array[ConditionFact] = []
@@ -435,11 +452,11 @@ pub fn WorkloadFacts::from_deployment(
         .iter()
         .any(fn(c) { c.type_ == "Available" && c.status == "True" }) {
         match availability_floor(fields, desired) {
-          Some(floor) if pod_count < floor =>
+          Some(floor) if ready_ceiling < floor =>
             gaps.push(
-              "观测冲突：Deployment Available=True，策略最低可用 \{floor}，仅匹配到 \{pod_count} 个 Pod",
+              "观测冲突：Deployment Available=True，策略最低可用 \{floor}，仅观察到 \{observed_ready} 个就绪 Pod，另有 \{unknown_ready} 个就绪状态未知",
             )
-          None if pod_count == 0 =>
+          None if ready_ceiling == 0 =>
             gaps.push(
               "Deployment Available=True，无法核实最低可用数，不能确认零 Pod",
             )
@@ -479,7 +496,23 @@ pub fn WorkloadFacts::from_deployment(
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )
-      rs_reported += replica_lower_bound(counts).to_int64()
+      let rs_min = replica_lower_bound(counts)
+      rs_reported += rs_min.to_int64()
+      if observations_by_rs is Some(observations) &&
+        object_uid(raw) is Some(id) &&
+        observations.get(id) is Some(obs) &&
+        replicasets_status.is_usable() &&
+        pods_status.is_usable() {
+        let min_ready = counts
+          .get("status.readyReplicas")
+          .unwrap_or(0)
+          .max(counts.get("status.availableReplicas").unwrap_or(0))
+        if rs_min > obs.active || min_ready > obs.ready + obs.unknown {
+          gaps.push(
+            "观测冲突：ReplicaSet/\{rs_name} 报告至少 \{rs_min} 个活动副本、\{min_ready} 个就绪副本，观察到 \{obs.active} 个活动 Pod、\{obs.ready} 个就绪、\{obs.unknown} 个就绪状态未知",
+          )
+        }
+      }
       let mut rs_conditions : Array[ConditionFact] = []
       if fields.get("status") is Some(Object(status)) {
         rs_conditions = conditions_from_json(Json::object(status))
@@ -493,14 +526,19 @@ pub fn WorkloadFacts::from_deployment(
     }
   }
   if replicasets_status.is_usable() && pods_status.is_usable() {
-    if reported > pod_count {
+    if reported > active {
       gaps.push(
-        "观测冲突：Deployment 报告至少 \{reported} 个副本，归属列表仅匹配到 \{pod_count} 个 Pod",
+        "观测冲突：Deployment 报告至少 \{reported} 个副本，归属列表仅匹配到 \{active} 个活动 Pod",
       )
     }
-    if rs_reported > pod_count.to_int64() {
+    if ready.max(available) > ready_ceiling {
       gaps.push(
-        "观测冲突：归属 ReplicaSet 合计报告至少 \{rs_reported} 个副本，归属列表仅匹配到 \{pod_count} 个 Pod",
+        "观测冲突：Deployment 报告至少 \{ready.max(available)} 个就绪副本，观察到 \{observed_ready} 个就绪 Pod，另有 \{unknown_ready} 个就绪状态未知",
+      )
+    }
+    if rs_reported > active.to_int64() {
+      gaps.push(
+        "观测冲突：归属 ReplicaSet 合计报告至少 \{rs_reported} 个副本，归属列表仅匹配到 \{active} 个活动 Pod",
       )
     }
   }
@@ -517,7 +555,7 @@ pub fn WorkloadFacts::from_deployment(
     events,
     quotas,
     pod_count,
-    non_terminal_pod_count: non_terminal_pod_count.unwrap_or(pod_count),
+    non_terminal_pod_count: non_terminal,
     pod_count_gaps: gaps,
     pod_missing: desired > 0 && observe_pods(pod_count, gaps) is Zero,
     replicasets_status,

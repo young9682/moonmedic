@@ -122,6 +122,16 @@ pub(all) struct QuotaFact {
 pub type ListStatus = @snapshot.ListStatus
 
 ///|
+/// Per-RS observations exclude terminal and deleting Pods. The unknown count
+/// covers missing Ready conditions in partial snapshots. An explicit Ready
+/// status of False or Unknown cannot corroborate a controller's ready count.
+pub(all) struct ReplicaObservation {
+  active : Int32
+  ready : Int32
+  unknown : Int32
+}
+
+///|
 /// Missing evidence and an observed zero must never be interchangeable.
 /// Unknown carries the number of individually verified Pods, not a total.
 pub(all) enum PodObservation {

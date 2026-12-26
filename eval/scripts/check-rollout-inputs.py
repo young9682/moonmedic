@@ -124,6 +124,11 @@ with TemporaryDirectory() as folder:
     draining["pods"][0]["metadata"].update(
         ownerReferences=owner("old"), deletionTimestamp="2026-11-20T00:00:00Z",
     )
+    # The old Pod is still using quota, but cannot explain a third available replica.
+    stale = diagnose(draining, fixture)
+    assert_undetermined(stale, "stale availableReplicas while an old Pod is deleting")
+    assert any(f["rule_id"] == "insufficient_evidence" for f in stale["findings"])
+    draining["deployment"]["status"]["availableReplicas"] = 2
     pending, = projections(diagnose(draining, fixture))
     assert pending["rule_id"] == "rollout_reachable"
     assert any(step.startswith("release_old_slot → create_new_pod") for step in pending["evidence"])
@@ -227,6 +232,6 @@ with TemporaryDirectory() as folder:
         replayed, = projections(diagnose(partial, fixture))
         assert replayed["rule_id"] == expected, replayed
 print(f"{len(mutations)} invalid/unsupported inputs and {len(percentage_cases)} percentage policies passed")
-print(f"{len(history_mutations) + 5} historical ReplicaSet cases passed")
+print(f"{len(history_mutations) + 6} historical ReplicaSet cases passed")
 print(f"{len(quota_cases) + len(quota_mutations)} overlapping pods quota cases passed")
 print("Minimum quota plan and its adjacent cap replays passed")

@@ -226,6 +226,58 @@ test "Pod observations distinguish exact totals from lower bounds" {
 }
 
 ///|
+test "a retained terminal Pod cannot satisfy the Deployment replica count" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep"},"spec":{"replicas":2},"status":{"replicas":1}}
+    ),
+  )
+  let facts = @rules.WorkloadFacts::from_deployment(
+    dep,
+    [],
+    events=[],
+    quotas=[],
+    pod_count=1,
+    non_terminal_pod_count=0,
+    pods_status=@snapshot.Available,
+    events_status=@snapshot.Empty,
+  )
+  inspect(facts.pod_observation() is Unknown(1), content="true")
+  inspect(facts.pod_missing, content="false")
+}
+
+///|
+test "a Ready deficit is distinct from a missing condition" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep"},"spec":{"replicas":2},"status":{"readyReplicas":2}}
+    ),
+  )
+  let rs = @json.parse(
+    (
+      #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]}}
+    ),
+  )
+  for unknown in [0, 1] {
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs],
+      events=[],
+      quotas=[],
+      pod_count=2,
+      non_terminal_pod_count=2,
+      observations_by_rs={ "rs": { active: 2, ready: 1, unknown, } },
+      pods_status=@snapshot.Available,
+      events_status=@snapshot.Empty,
+    )
+    inspect(
+      (facts.pod_observation() is Unknown(2)) == (unknown == 0),
+      content="true",
+    )
+  }
+}
+
+///|
 test "availability and rollout clamp and round the same budget" {
   let quarter = Json::string("25%")
   let zero = Json::number(0)
