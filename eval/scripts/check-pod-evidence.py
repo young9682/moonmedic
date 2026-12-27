@@ -533,7 +533,7 @@ def zero_evidence_cases():
     case["deployment"]["status"]["replicas"] = 0
     yield "coverage-deployment-total", case, "代次不完整"
     case = copy.deepcopy(base)
-    case["replicasets"][1]["metadata"]["ownerReferences"][0]["uid"] = "foreign"
+    case["replicasets"][1]["metadata"]["ownerReferences"][0].update(uid="foreign", name="foreign")
     yield "coverage-foreign", case, "未覆盖"
     for source in ("replicasets", "pods"):
         case = copy.deepcopy(lost)
@@ -795,7 +795,91 @@ def combination_cases():
     yield "quota-zero", fixture("e01-quota-zero-pods"), "zero"
 
 
+def rejected_snapshots():
+    # Paths are relative to the repository, so archived errors contain no local paths.
+    cases = [
+        ("argument", [], "snapshot_argument"),
+        ("missing", ["eval/fixtures/no-such-snapshot.json"], "snapshot_read"),
+        ("invalid-json", ["README.md"], "snapshot_json"),
+        ("invalid-shape", [], "snapshot_schema"),
+        ("unsupported", [], "snapshot_schema"),
+    ]
+    records = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, paths, code in cases:
+            raw = None
+            if label in ("invalid-shape", "unsupported"):
+                raw = {} if label == "invalid-shape" else {"target_kind": "Job", "target_name": "test"}
+                path = Path(tmp) / "invalid.json"
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                paths = [str(path)]
+            args = ["--snapshot", *paths]
+            report = run_cli(args, exit_code=1)
+            message = run_cli(args, markdown=True, exit_code=1).strip()
+            assert message and report == {"error": {"code": code, "message": message}}, label
+            records.append({"case": label, "input": raw if raw is not None else paths,
+                            "exit_code": 1, "json": report, "text": message})
+            print("PASS snapshot-error-" + label)
+    if os.environ.get("MOONMEDIC_EVIDENCE_DIR"):
+        out = Path(os.environ["MOONMEDIC_EVIDENCE_DIR"]).parent / "snapshot-errors.json"
+        out.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def identity_cases():
+    # Retain the two foreign Pods and explicitly make both Ready.
+    base = fixture("e04-foreign-workload")
+    for pod in base["pods"]:
+        pod["status"] = {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+    foreign = next(rs for rs in base["replicasets"] if rs["status"]["replicas"] == 2)
+    foreign["status"].update(readyReplicas=2, availableReplicas=2)
+    yield "identity-foreign", copy.deepcopy(base), "zero"
+    case = copy.deepcopy(base)
+    case["target_name"] = foreign["metadata"]["ownerReferences"][0]["name"]
+    yield "identity-name", case, "metadata.name"
+    case = copy.deepcopy(base)
+    case["deployment"]["metadata"]["namespace"] = "other-ns"
+    yield "identity-namespace", case, "metadata.namespace"
+    foreign["metadata"]["ownerReferences"][0]["name"] = base["target_name"]
+    yield "identity-recreated", copy.deepcopy(base), "ReplicaSet.metadata.ownerReferences"
+    base["replicasets"] = [foreign]
+    base["deployment"]["status"]["replicas"] = 0
+    yield "identity-replaced", copy.deepcopy(base), "ReplicaSet.metadata.ownerReferences"
+    base["data_status"]["pods"] = {"state": "truncated", "seen": 2}
+    yield "identity-replaced-truncated", base, "ReplicaSet.metadata.ownerReferences"
+
+
+def terminal_deletions(replay):
+    # Keep both generations and the rejection. Remove one positive counter per edge.
+    edges = 0
+    for label, base, _ in terminal_combinations():
+        if not label.endswith("-e02-lost"):
+            continue
+        verdicts = {}
+        for mask in range(16):
+            case = copy.deepcopy(base)
+            dep, rs = case["deployment"]["status"], case["replicasets"][0]["status"]
+            parents = {}
+            for bit, obj, key in ((1, dep, "replicas"), (2, dep, "updatedReplicas"),
+                                  (4, rs, "replicas"), (8, rs, "fullyLabeledReplicas")):
+                if mask & bit:
+                    del obj[key]
+                    parents[mask ^ bit] = verdicts[mask ^ bit]
+            reason = "控制器状态" if mask == 15 else "观测冲突"
+            verdicts[mask] = replay(f"{label}-counts-{mask:04b}", case, reason, parents)
+            edges += len(parents)
+        for obj in (case["deployment"], case["replicasets"][0]):
+            del obj["status"]
+        replay(label + "-no-status", copy.deepcopy(case), "代次不完整", {15: verdicts[15]})
+        case["data_status"]["pods"] = {"state": "truncated", "seen": 1}
+        replay(label + "-no-status-truncated", case, "truncated", ())
+    assert edges == 64
+    print(f"Checked {edges} single-counter deletions with terminal Pods")
+
+
 def run_combinations(replay):
+    for name, case, expected in identity_cases():
+        replay(name, case, expected, ())
+    terminal_deletions(replay)
     for name, case, expected in combination_cases():
         replay(name, case, expected, ())
 
@@ -839,13 +923,18 @@ def run_combinations(replay):
 
 
 def check_combination(label, case, expected, args, env=None, responses=None, parents=None):
-    report = run_cli(args, env=env)
+    conflict = "-identity-" in label and expected != "zero"
+    exit_code = 1 if conflict else 0
+    report = run_cli(args, env=env, exit_code=exit_code)
     result = findings(report)
-    markdown = run_cli(args, env=env, markdown=True)
+    markdown = run_cli(args, env=env, markdown=True, exit_code=exit_code)
+    precise = any("hard ≥" in f["detail"] for f in result.values())
+    assert precise == ("hard ≥" in markdown), label
     zero = "workload_no_pods" in result
     assert zero == ("[workload_no_pods]" in markdown), label
     if parents:
-        for parent, was_zero in parents.items():
+        for parent, (was_zero, was_precise) in parents.items():
+            assert was_precise or not precise, f"{label}: deletion from {parent:04b} restored quota estimate"
             assert was_zero or not zero, f"{label}: deleting evidence from {parent:04b} created a zero verdict"
     if "-erase-" in label:
         if "-first-" in label or "-quota-" in label:
@@ -854,7 +943,12 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if expected in ("zero", "positive"):
+    if conflict:
+        assert report["phase"] == "Unknown" and report["target"] == case["target_name"], label
+        assert list(result) == ["insufficient_evidence"] and not report.get("summary"), label
+        assert result["insufficient_evidence"]["evidence_refs"][0]["field_path"] == expected, label
+        assert "目标身份冲突" in markdown and expected in markdown and not precise, label
+    elif expected in ("zero", "positive"):
         assert "insufficient_evidence" not in result, (label, result.keys())
         assert zero == (expected == "zero"), label
         if expected == "zero":
@@ -954,7 +1048,7 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
     else:
         save_evidence(label, responses, report, markdown, api=True)
     print(f"PASS {label}")
-    return zero
+    return zero, precise
 
 
 def offline_combinations():
@@ -1115,5 +1209,6 @@ if __name__ == "__main__":
     replica_counters()
     counter_provenance()
     terminal_quota()
+    rejected_snapshots()
     offline_combinations()
     api_pages()

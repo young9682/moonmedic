@@ -2,6 +2,10 @@
 # Run on a disposable kind cluster named moonmedic-rollout.
 set -euo pipefail
 test "$(kubectl config current-context)" = kind-moonmedic-rollout
+cli=(moon run cmd/main --)
+if [[ -n ${MOONMEDIC_BIN:-} ]]; then
+  cli=("$MOONMEDIC_BIN")
+fi
 out=${1:?pass an evidence directory}
 mkdir -p "$out"
 ns=moonmedic-eval-rollout
@@ -68,7 +72,7 @@ kubectl proxy --address=127.0.0.1 --port=8001 >"$out/proxy.log" 2>&1 &
 proxy=$!
 trap 'kill "$proxy" "$watcher" 2>/dev/null || true' EXIT
 for _ in {1..20}; do curl -fsS http://127.0.0.1:8001/version >/dev/null && break; sleep 1; done
-MOONMEDIC_SERVER=http://127.0.0.1:8001 moon run cmd/main -- --deployment "$ns" web --json >"$out/live-diagnosis.json"
+MOONMEDIC_SERVER=http://127.0.0.1:8001 "${cli[@]}" --deployment "$ns" web --json >"$out/live-diagnosis.json"
 jq -e 'any(.findings[]; .rule_id=="rollout_blocked")' "$out/live-diagnosis.json" >/dev/null
 jq -e 'any(.findings[] | select(.rule_id=="rollout_blocked") | .evidence[];
   contains("maxSurge=1，maxUnavailable=0"))' "$out/live-diagnosis.json" >/dev/null
@@ -80,11 +84,11 @@ jq -e 'any(.findings[] | select(.rule_id=="rollout_blocked") | .evidence[];
   contains("生效 pods 配额至少为 5") and contains("增加 1 个名额"))' "$out/live-diagnosis.json" >/dev/null
 # Predict the effect of relaxing one quota and then both quotas.
 jq '(.quotas[] | select(.metadata.name=="slots") | .spec.hard.pods, .status.hard.pods)="5"' "$out/blocked.json" >"$out/one-raised-counterfactual.json"
-moon run cmd/main -- --snapshot "$out/one-raised-counterfactual.json" --json >"$out/one-raised-prediction.json"
+"${cli[@]}" --snapshot "$out/one-raised-counterfactual.json" --json >"$out/one-raised-prediction.json"
 jq -e 'any(.findings[]; .rule_id=="rollout_blocked"
   and any(.evidence[]; contains("生效 pods 配额上限 4（guard-slots）")))' "$out/one-raised-prediction.json" >/dev/null
 jq '(.quotas[] | .spec.hard.pods, .status.hard.pods)="5"' "$out/blocked.json" >"$out/counterfactual.json"
-moon run cmd/main -- --snapshot "$out/counterfactual.json" --json >"$out/recovery-prediction.json"
+"${cli[@]}" --snapshot "$out/counterfactual.json" --json >"$out/recovery-prediction.json"
 jq -e 'any(.findings[]; .rule_id=="rollout_reachable")' "$out/recovery-prediction.json" >/dev/null
 "${k[@]}" patch quota slots -p '{"spec":{"hard":{"pods":"5"}}}'
 "${k[@]}" wait --for=jsonpath='{.status.hard.pods}'=5 quota/slots --timeout=90s
@@ -118,7 +122,7 @@ jq -e '.deployment.status.updatedReplicas==3 and .deployment.status.availableRep
  and (.pods|length)==4 and all(.pods[]; .metadata.deletionTimestamp==null)
  and any(.replicasets[]; .spec.template.metadata.annotations["test-revision"]=="new" and .status.availableReplicas==3)
  and all(.replicasets[] | select(.spec.template.metadata.annotations["test-revision"]!="new"); .spec.replicas==0)' "$out/recovered.json" >/dev/null
-moon run cmd/main -- --snapshot "$out/recovered.json" --json >"$out/final-diagnosis.json"
+"${cli[@]}" --snapshot "$out/recovered.json" --json >"$out/final-diagnosis.json"
 jq -e 'any(.findings[]; .rule_id=="rollout_reachable" and (.detail|contains("已达到替换目标")))' "$out/final-diagnosis.json" >/dev/null
 for phase in before blocked one-raised recovered; do
   jq -c --arg phase "$phase" '{phase:$phase,quotas:[.quotas[]|{name:.metadata.name,status}],rs:[.replicasets[]|{name:.metadata.name,desired:.spec.replicas,available:(.status.availableReplicas//0)}]}' "$out/$phase.json"
@@ -134,7 +138,7 @@ wait_for_quota_denial fixed-quota || {
   exit 1
 }
 bash eval/scripts/capture-snapshot.sh rollout fixed-quota "$out/fixed-quota-blocked.json"
-moon run cmd/main -- --snapshot "$out/fixed-quota-blocked.json" --json >"$out/fixed-quota-plan.json"
+"${cli[@]}" --snapshot "$out/fixed-quota-blocked.json" --json >"$out/fixed-quota-plan.json"
 jq -e 'any(.findings[]; .rule_id=="rollout_blocked"
   and any(.evidence[]; contains("maxUnavailable 至少为 1，最低可用副本数从 1 降到 0"))
   and any(.evidence[]; startswith("放宽 maxUnavailable 后的路径 scale_old_rs(-1)")))' "$out/fixed-quota-plan.json" >/dev/null

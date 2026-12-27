@@ -1,11 +1,13 @@
 """Check rollout input guards through the snapshot CLI."""
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
 
 root = Path(__file__).resolve().parents[2]
+cli = [os.environ["MOONMEDIC_BIN"]] if os.environ.get("MOONMEDIC_BIN") else ["moon", "run", "cmd/main", "--"]
 base = json.loads((root / "eval/fixtures/rollout-a-full.snapshot.json").read_text(encoding="utf-8"))
 mutations = [
     (("data_status",), {"pods": {"state": "truncated", "seen": 4}}),
@@ -29,7 +31,7 @@ mutations += [
 
 def diagnose(case, fixture):
     fixture.write_text(json.dumps(case), encoding="utf-8")
-    result = run(["moon", "run", "cmd/main", "--", "--snapshot", str(fixture), "--json"],
+    result = run([*cli, "--snapshot", str(fixture), "--json"],
                  cwd=root, check=True, capture_output=True, encoding="utf-8")
     return json.loads(result.stdout)
 

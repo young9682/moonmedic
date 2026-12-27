@@ -50,10 +50,13 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Verify that deleting controller evidence cannot create a zero-Pod diagnosis via snapshots or HTTP
+      - name: Check identity, zero and quota evidence invariants and CLI failures via snapshots and HTTP
         run: |
           set -euo pipefail
           export PYTHONOPTIMIZE=0
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test -x "$MOONMEDIC_BIN"
+          fi
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then
             evidence="$RUNNER_TEMP/pod-evidence"
             export MOONMEDIC_EVIDENCE_DIR="$evidence/offline"
