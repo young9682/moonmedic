@@ -57,6 +57,7 @@
   "quotas": [
     {
       "metadata": {
+        "namespace": "evaluation",
         "name": "other-quota"
       },
       "status": {
@@ -70,6 +71,7 @@
     },
     {
       "metadata": {
+        "namespace": "evaluation",
         "name": "compute"
       },
       "status": {

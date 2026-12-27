@@ -876,7 +876,7 @@ test "quota disagreement suppresses estimates but preserves verified Pod counts 
   for (limit, valid) in [("10", true), ("11", false), ("invalid", false)] {
     let raw = @json.parse(
       (
-        $|{"metadata":{"name":"compute"},"spec":{"hard":{"pods":"\{limit}"}}}
+        $|{"metadata":{"name":"compute","namespace":"prod"},"spec":{"hard":{"pods":"\{limit}"}}}
       ),
     )
     let results = @rules.run_snapshot_workload(facts, [raw])
@@ -904,4 +904,44 @@ test "quota disagreement suppresses estimates but preserves verified Pod counts 
   assert_true(
     results.iter().any(fn(f) { f.rule_id == "insufficient_evidence" }),
   )
+}
+
+///|
+test "namespace usage and quota identity gate only quota corroboration" {
+  let facts = workload_fixture_facts(
+    @json.parse(REPLICASET_QUOTA),
+    @json.parse(QUOTA_COMPUTE),
+    [],
+    pod_count=1,
+  )
+  let valid = @json.parse(
+    (
+      #|{"metadata":{"name":"compute","namespace":"prod"},"spec":{"hard":{"pods":"10"}}}
+    ),
+  )
+  let foreign = @json.parse(
+    (
+      #|{"metadata":{"name":"compute","namespace":"other"},"spec":{"hard":{"pods":"10"}}}
+    ),
+  )
+  for
+    (items, minimum, allowed) in [
+      ([valid], 10, true),
+      ([valid], 11, false),
+      ([foreign], 1, false),
+      ([valid, foreign], 1, false),
+      ([foreign, valid], 1, false),
+    ] {
+    let results = @rules.run_snapshot_workload(
+      facts,
+      items,
+      namespace_minimum=minimum,
+    )
+    assert_eq(results[0].rule_id, "quota_exceeded")
+    assert_eq(results[0].detail.contains("hard ≥11"), allowed)
+    assert_eq(
+      results.iter().any(fn(f) { f.rule_id == "insufficient_evidence" }),
+      !allowed,
+    )
+  }
 }

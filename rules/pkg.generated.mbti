@@ -33,7 +33,7 @@ pub fn run_all(PodFacts) -> Array[Finding]
 
 pub fn run_all_workload(WorkloadFacts) -> Array[Finding]
 
-pub fn run_snapshot_workload(WorkloadFacts, Array[@json.Json]) -> Array[Finding]
+pub fn run_snapshot_workload(WorkloadFacts, Array[@json.Json], namespace_minimum? : Int32) -> Array[Finding]
 
 pub fn valid_uid(String) -> Bool
 

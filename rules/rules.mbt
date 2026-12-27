@@ -484,6 +484,9 @@ fn rule_quota_exceeded(
   let mut measured = false
   let recommendations : Array[String] = []
   for quota in facts.quotas {
+    if review.invalid_identity.contains(quota.name) {
+      continue
+    }
     if requested_by_quota.get(quota.name) is Some(requests) {
       for resource, request in requests {
         if resource == "pods" && review.blocked.contains(quota.name) {
@@ -597,6 +600,9 @@ fn rule_quota_at_capacity(
   let evidence : Array[String] = []
   let refs : Array[Evidence] = []
   for quota in facts.quotas {
+    if review.invalid_identity.contains(quota.name) {
+      continue
+    }
     for pair in quota.hard {
       let (resource, hard) = pair
       if resource == "pods" && review.blocked.contains(quota.name) {
@@ -925,8 +931,12 @@ pub fn run_all_workload(facts : WorkloadFacts) -> Array[Finding] {
 pub fn run_snapshot_workload(
   facts : WorkloadFacts,
   quotas : Array[Json],
+  namespace_minimum~ : Int32 = 0,
 ) -> Array[Finding] {
-  run_workload(facts, review_pods_quotas(facts, Some(quotas)))
+  run_workload(
+    facts,
+    review_pods_quotas(facts, Some(quotas), namespace_minimum~),
+  )
 }
 
 ///|

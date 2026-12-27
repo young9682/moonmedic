@@ -165,9 +165,16 @@ fn diagnose_workload(
     },
   )
   let terminating_by_rs : Map[String, Int32] = Map([])
-  let (pod_count, non_terminal_pod_count, observations_by_rs, ownership_gaps) = count_owned_pods(
+  let (
+    pod_count,
+    non_terminal_pod_count,
+    namespace_minimum,
+    observations_by_rs,
+    ownership_gaps,
+  ) = count_owned_pods(
     scoped_replicasets,
     snapshot.pods,
+    snapshot.ns,
     terminating_by_rs,
   )
   check_owner_chains(snapshot.replicasets, snapshot.pods, ownership_gaps)
@@ -235,7 +242,12 @@ fn diagnose_workload(
       unavailable
     }
   }
-  let findings = @rules.run_snapshot_workload(facts, snapshot.quotas)
+  let findings = @rules.run_snapshot_workload(
+    // The request namespace also covers legacy Deployment metadata omissions.
+    { ..facts, ns: snapshot.ns, },
+    snapshot.quotas,
+    namespace_minimum~,
+  )
   let notes = clone_notes(snapshot.notes)
   if scoped_by_uid &&
     scoped_replicasets.length() >= 2 &&
@@ -478,8 +490,15 @@ fn observe_replica(
 fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
+  ns : String,
   terminating_by_rs : Map[String, Int32],
-) -> (Int32, Int32, Map[String, @rules.ReplicaObservation], Array[String]) {
+) -> (
+  Int32,
+  Int32,
+  Int32,
+  Map[String, @rules.ReplicaObservation],
+  Array[String],
+) {
   let observations : Map[String, @rules.ReplicaObservation] = Map([])
   let uids : Array[String] = []
   for raw in replicasets {
@@ -512,16 +531,25 @@ fn count_owned_pods(
   }
   let mut count = 0
   let mut non_terminal_count = 0
+  let mut namespace_minimum = 0
   let mut unknown_phase = 0
   for pod in pods {
     guard @rules.object_uid(pod) is Some(uid) &&
       occurrences.get(uid).unwrap_or(0) == 1 else {
       continue
     }
+    // Quota covers other controllers too. Keep this lower bound separate
+    // from the target count used to compute the replica deficit.
+    let status = field(pod, "status")
+    if field(field(pod, "metadata"), "namespace") == Json::string(ns) {
+      match field(status, "phase") {
+        String("Running") | String("Pending") => namespace_minimum += 1
+        _ => ()
+      }
+    }
     for uid in uids {
       guard @rules.owned_by_uid(pod, uid) else { continue }
       count += 1
-      let status = field(pod, "status")
       match field(status, "phase") {
         String("Failed") | String("Succeeded") => break
         String("Running") | String("Pending") => non_terminal_count += 1
@@ -551,7 +579,7 @@ fn count_owned_pods(
       "\{unknown_phase} 个归属 Pod 的 status.phase 缺失、未知或无效，无法确认非终态 Pod 数",
     )
   }
-  (count, non_terminal_count, observations, gaps)
+  (count, non_terminal_count, namespace_minimum, observations, gaps)
 }
 
 ///|

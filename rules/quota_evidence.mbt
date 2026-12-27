@@ -1,6 +1,7 @@
 ///|
 /// Quota inconsistencies affect estimates, not ownership or the Pod count.
 priv struct PodsQuotaReview {
+  invalid_identity : Map[String, Bool]
   blocked : Map[String, Bool]
   reasons : Array[String]
   refs : Array[Evidence]
@@ -10,16 +11,46 @@ priv struct PodsQuotaReview {
 fn review_pods_quotas(
   facts : WorkloadFacts,
   raw : Array[Json]?,
+  namespace_minimum~ : Int32 = 0,
 ) -> PodsQuotaReview {
-  let review : PodsQuotaReview = { blocked: {}, reasons: [], refs: [], }
+  let review : PodsQuotaReview = {
+    invalid_identity: {},
+    blocked: {},
+    reasons: [],
+    refs: [],
+  }
   let specs : Map[String, Json] = Map([])
   if raw is Some(items) {
     for item in items {
-      if item is Object(obj) &&
+      guard item is Object(obj) &&
         obj.get("metadata") is Some(Object(meta)) &&
-        meta.get("name") is Some(String(name)) {
-        specs[name] = obj.get("spec").unwrap_or(Json::null())
+        meta.get("name") is Some(String(name)) &&
+        !name.trim().is_empty() else {
+        review.invalid_identity[""] = true
+        review.reasons.push("ResourceQuota 的 metadata.name 缺失或无效")
+        continue
       }
+      let ns = meta.get("namespace").unwrap_or(Json::null())
+      if name.trim() != name ||
+        facts.ns.trim().is_empty() ||
+        ns != Json::string(facts.ns) ||
+        specs.contains(name) {
+        review.invalid_identity[name] = true
+        review.reasons.push(
+          "ResourceQuota/\{name} 身份不明确，要求 metadata.namespace = \{facts.ns} 且名称唯一",
+        )
+        review.refs.push(
+          evidence_ref(
+            source="resourcequota",
+            resource_kind="ResourceQuota",
+            object_name=name,
+            field_path="metadata.namespace",
+            observed_value=ns.stringify(),
+          ),
+        )
+      }
+      // Never pair status from one item with the spec of a namesake.
+      specs[name] = obj.get("spec").unwrap_or(Json::null())
     }
   }
   let requested : Map[String, Bool] = Map([])
@@ -32,6 +63,11 @@ fn review_pods_quotas(
   }
   for quota in facts.quotas {
     let name = quota.name
+    if raw is Some(_) &&
+      (!specs.contains(name) || review.invalid_identity.contains(name)) {
+      review.invalid_identity[name] = true
+      continue
+    }
     let relevant = requested.contains(name)
     guard quota.hard_quantity("pods") is Some(hard) &&
       quota.used_quantity("pods") is Some(used) else {
@@ -100,6 +136,23 @@ fn review_pods_quotas(
           object_name=facts.name,
           field_path="observed_non_terminal_pod_minimum",
           observed_value=facts.non_terminal_pod_count.to_string(),
+        ),
+      )
+    }
+    if !scoped &&
+      namespace_minimum > facts.non_terminal_pod_count &&
+      usage is Some(count) &&
+      count < namespace_minimum.to_double() {
+      review.reasons.push(
+        "ResourceQuota/\{name} status.used.pods = \{used} 低于已观察到的同命名空间 \{namespace_minimum} 个非终态 Pod",
+      )
+      review.refs.push(
+        evidence_ref(
+          source="snapshot",
+          resource_kind="Namespace",
+          object_name=facts.ns,
+          field_path="observed_namespace_non_terminal_pod_minimum",
+          observed_value=namespace_minimum.to_string(),
         ),
       )
     }
