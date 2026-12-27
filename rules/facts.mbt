@@ -396,7 +396,7 @@ fn check_generation(
   name : String,
   refs : Array[Evidence],
   gaps : Array[String],
-  empty_list : Bool,
+  require_current : Bool,
 ) -> Unit {
   let mut generation : Int64? = None
   let mut observed : Int64? = None
@@ -445,14 +445,12 @@ fn check_generation(
       gaps.push(
         "\{kind}/\{name} 代次冲突：status.observedGeneration = \{seen}，高于 metadata.generation = \{current}",
       )
-    // Legacy snapshots may omit both fields. A partial pair cannot
-    // corroborate an explicit zero when the owned Pod list is empty.
-    (Some(_), None) | (None, Some(_)) if empty_list &&
-      fields.get("status") is Some(Object(status)) &&
-      status.get("replicas") is Some(Number(total, ..)) &&
-      total == 0.0 =>
+    (Some(_), Some(_)) => ()
+    // Dropping the last generation field must not restore a zero claim.
+    // Apply the same prerequisite even when the RS total was also lost.
+    _ if require_current =>
       gaps.push(
-        "\{kind}/\{name} 代次不完整，无法核实 status.replicas = 0",
+        "\{kind}/\{name} 代次不完整，确认零 Pod 需要 metadata.generation 和 status.observedGeneration",
       )
     _ => ()
   }
@@ -543,11 +541,18 @@ pub fn WorkloadFacts::from_deployment(
       ns = json_sf(meta, "namespace").unwrap_or("")
       name = json_sf(meta, "name").unwrap_or("")
     }
-    check_generation(fields, "Deployment", name, counters, gaps, pod_count == 0)
     let counts = read_replica_counts(fields, "Deployment", name, counters, gaps)
     if fields.get("spec") is Some(Object(_)) {
       desired = counts.get("spec.replicas").unwrap_or(1)
     }
+    check_generation(
+      fields,
+      "Deployment",
+      name,
+      counters,
+      gaps,
+      desired > 0 && pod_count == 0,
+    )
     ready = counts.get("status.readyReplicas").unwrap_or(0)
     available = counts.get("status.availableReplicas").unwrap_or(0)
     reported = replica_lower_bound(counts)
@@ -613,7 +618,7 @@ pub fn WorkloadFacts::from_deployment(
         rs_name,
         counters,
         gaps,
-        pod_count == 0,
+        desired > 0 && pod_count == 0,
       )
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,

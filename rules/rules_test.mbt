@@ -159,15 +159,15 @@ test "quantity parser handles milli, binary and decimal suffixes" {
 ///|
 /// Fixture: Deployment whose ReplicaSet cannot create Pods because the
 /// namespace quota for `pods` is exhausted. No Pod object exists at all.
-const DEPLOYMENT_QUOTA = "{\"metadata\":{\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet has timed out progressing\"}]}}"
+const DEPLOYMENT_QUOTA = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet has timed out progressing\"}]}}"
 
 ///|
-const REPLICASET_QUOTA = "{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"pods \\\"payments-api-7d9f6b-x2k9l\\\" is forbidden: exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}"
+const REPLICASET_QUOTA = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"pods \\\"payments-api-7d9f6b-x2k9l\\\" is forbidden: exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}"
 
 ///|
 /// Same ownership, but no ReplicaFailure condition: used to test the
 /// quota-at-capacity warning without a corroborated creation failure.
-const REPLICASET_HEALTHY = "{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":0}}"
+const REPLICASET_HEALTHY = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0}}"
 
 ///|
 const QUOTA_COMPUTE = "{\"metadata\":{\"name\":\"compute\"},\"status\":{\"hard\":{\"pods\":\"10\",\"requests.cpu\":\"4\"},\"used\":{\"pods\":\"10\",\"requests.cpu\":\"4\"}}}"
@@ -227,10 +227,13 @@ test "Pod observations distinguish exact totals from lower bounds" {
 
 ///|
 test "empty lists require controller evidence before reporting zero" {
-  for state in ["{}", "{\"observedGeneration\":1}", "{\"replicas\":0}"] {
+  for
+    state in [
+      "{}", "{\"observedGeneration\":1}", "{\"replicas\":0}", "{\"replicas\":0,\"observedGeneration\":1}",
+    ] {
     let dep = @json.parse(
       (
-        $|{"metadata":{"uid":"dep"},"spec":{"replicas":2},"status":\{state}}
+        $|{"metadata":{"uid":"dep","generation":1},"spec":{"replicas":2},"status":\{state}}
       ),
     )
     let facts = @rules.WorkloadFacts::from_deployment(
@@ -242,7 +245,11 @@ test "empty lists require controller evidence before reporting zero" {
       pods_status=@snapshot.Empty,
       events_status=@snapshot.Empty,
     )
-    inspect(facts.pod_missing == (state == "{\"replicas\":0}"), content="true")
+    inspect(
+      facts.pod_missing ==
+      (state == "{\"replicas\":0,\"observedGeneration\":1}"),
+      content="true",
+    )
   }
 }
 
@@ -298,6 +305,30 @@ test "only matching per-object generations can corroborate explicit zero totals"
     let current = dep_seen == 3 && rs_seen == 2
     inspect(facts.pod_missing == current, content="true")
     inspect((facts.pod_observation() is Unknown(0)) == !current, content="true")
+  }
+}
+
+///|
+test "deleting either or both generation fields cannot restore a zero verdict" {
+  for meta in ["", ",\"generation\":3"] {
+    for seen in ["", ",\"observedGeneration\":2"] {
+      let dep = @json.parse(
+        (
+          $|{"metadata":{"uid":"dep"\{meta}},"spec":{"replicas":3},"status":{"replicas":0\{seen}}}
+        ),
+      )
+      let facts = @rules.WorkloadFacts::from_deployment(
+        dep,
+        [],
+        events=[],
+        quotas=[],
+        pod_count=0,
+        pods_status=@snapshot.Empty,
+        events_status=@snapshot.Empty,
+      )
+      inspect(facts.pod_observation() is Unknown(0), content="true")
+      inspect(facts.pod_missing, content="false")
+    }
   }
 }
 
@@ -611,7 +642,7 @@ const QUOTA_COMPUTE_UNSATURATED = "{\"metadata\":{\"name\":\"compute\"},\"status
 ///|
 /// Fixture: ReplicaFailure with a plain message that never mentions quota —
 /// the cause could be LimitRange, a webhook or RBAC instead.
-const REPLICASET_PLAIN_FAILURE = "{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"Error creating pod\"}]}}"
+const REPLICASET_PLAIN_FAILURE = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"Error creating pod\"}]}}"
 
 ///|
 fn finding_rule_ids(facts : @rules.WorkloadFacts) -> Array[String] {
