@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.19 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.20 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -165,7 +165,9 @@ moon run cmd/main -- prod payments-api
 
 若观察到的非终态 Pod 数大于零但少于目标，Deployment 和各归属 RS 的代次须完整且各自一致，实际副本数须与观察到的活动 Pod 相符。否则仅报告观察下限，保留有依据的配额拒绝，暂停精确估算和路径推演。例如目标 3、配额 2/2、两副本就绪时建议 `hard ≥3`。漏采一个 Pod 且控制器计数缺失时，不会误报 `hard ≥4`。只有终态 Pod 时，精确估算仍需控制器佐证非终态 Pod 数为零。
 
-无作用域的 `pods` 配额还需满足两项条件。配置上限 `spec.hard.pods` 与状态上限 `status.hard.pods` 一致，`status.used.pods` 不低于已观察到的归属非终态 Pod 数。例如已看到两个运行中 Pod，配额却只报告 1/1 时，仍保留明确的配额拒绝并提示证据不足，不给出上限建议。带作用域的配额也不按全部归属 Pod 估算。
+估算上限时，ResourceQuota 必须与目标同命名空间，名称唯一且匹配拒绝事件。缺失身份、跨命名空间或同名重复时，报告保留拒绝事件，提示证据不足，不用该对象的状态佐证拒绝。带作用域的配额不按整个命名空间估算。
+
+无作用域的 `pods` 配额要求 `spec.hard.pods` 与 `status.hard.pods` 一致。用量下限统计同命名空间内 UID 唯一、处于 Running 或 Pending 的 Pod，包含其他工作负载。副本差额只看目标。例如目标 2/3，另有一个 Job Pod 在运行，配额报告 2/2 时撤回上限建议，报告 3/3 时才建议 `hard ≥4`。用量矛盾本身不改变已核实的零 Pod 结论。
 
 `--snapshot` 缺路径、文件不可读、JSON 无效、结构错误或目标类型不受支持时退出 `1`。加 `--json` 可读取 `error.code` 和 `error.message`。目标可读但列表证据不完整时（如 Pod LIST 403），工具仍可生成部分诊断，调用方应检查 `findings`。
 
@@ -193,7 +195,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 77 个测试
+moon test          # 78 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
