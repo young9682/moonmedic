@@ -302,3 +302,45 @@ test "cross-namespace ownership cannot corroborate a Deployment" {
     inspect(result.workload_facts is None, content="true")
   }
 }
+
+///|
+fn recovery_sample(status : String) -> @core.SnapshotDiagnosis raise {
+  let raw =
+    $|{
+    $| "ns":"prod","target_kind":"Deployment","target_name":"web",
+    $| "deployment":{"metadata":{"name":"web","namespace":"prod","uid":"d","generation":2},
+    $|   "spec":{"replicas":1,"template":{"metadata":{"labels":{"app":"web"}},"spec":{}}},
+    $|   "status":{"replicas":1,"availableReplicas":1,"readyReplicas":1,\{status}}},
+    $| "replicasets":[{"metadata":{"name":"web-r","uid":"r","namespace":"prod","generation":1,
+    $|   "ownerReferences":[{"kind":"Deployment","uid":"d","controller":true}]},
+    $|   "spec":{"replicas":1,"template":{"metadata":{"labels":{"app":"web"}},"spec":{}}},
+    $|   "status":{"observedGeneration":1,"replicas":1,"readyReplicas":1,"availableReplicas":1}}],
+    $| "pods":[{"metadata":{"uid":"p","namespace":"prod","ownerReferences":[{"kind":"ReplicaSet","uid":"r","controller":true}]},
+    $|   "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}],
+    $| "events":[{"reason":"FailedCreate","message":"exceeded quota: slots, requested: pods=1, used: pods=1, limited: pods=1",
+    $|   "involvedObject":{"kind":"ReplicaSet","name":"web-r","uid":"r"}}],
+    $| "quotas":[]}
+  @core.diagnose(
+    @snapshot.ClusterSnapshot::from_json(@json.parse(raw)).unwrap(),
+  )
+}
+
+///|
+test "recovered revision keeps rejection history even without quota or an old RS" {
+  let result = recovery_sample("\"observedGeneration\":2,\"updatedReplicas\":1")
+  let ids = finding_ids(result.diagnosis.findings)
+  inspect(ids.join("|"), content="historical_failed_create")
+  inspect(result.workload_facts.unwrap().events.length(), content="0")
+}
+
+///|
+test "availability alone cannot prove recovery with missing or stale update evidence" {
+  for
+    status in [
+      "\"observedGeneration\":2", "\"observedGeneration\":1,\"updatedReplicas\":1",
+      "\"observedGeneration\":2,\"updatedReplicas\":0", "\"observedGeneration\":2,\"updatedReplicas\":1,\"terminatingReplicas\":1",
+    ] {
+    let ids = finding_ids(recovery_sample(status).diagnosis.findings)
+    inspect(list_contains(ids, "historical_failed_create"), content="false")
+  }
+}

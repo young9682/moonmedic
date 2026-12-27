@@ -143,6 +143,7 @@ fn finding_layer(rule_id : String) -> String {
     | "sched_insufficient"
     | "probe_fail" => "root_cause"
     "replicaset_create_failed" | "deployment_stalled" => "mechanism"
+    "historical_failed_create" => "related"
     "workload_no_pods" => "symptom"
     "insufficient_evidence" => "insufficient"
     _ => "related"
