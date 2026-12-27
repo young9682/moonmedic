@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.12 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.13 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
