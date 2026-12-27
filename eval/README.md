@@ -89,3 +89,13 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 - `occupancy-{job,owned,zero}-{00,01,10,11}` 分别保留两字段、删除命名空间、删除阶段、同时删除。任何一次删除都不能恢复精确建议。另测空白、空值、未知阶段、整个状态缺失、截断、终态和明确外部占用。
 - `occupancy-rs-*` 删除目标 RS 命名空间，`occupancy-both-*` 再删除 Deployment 命名空间。两组均不能判零或估算上限。
 - `identity-zero-replicaset-namespace` 将 E04 的目标 RS 移到其他命名空间。另用两个 Ready Pod 的输入分别移动归属 RS 或 Pod。三例都只报证据不足并以 1 退出。
+
+## 控制器归属对照
+
+运行 `python -X utf8 eval/scripts/check-pod-evidence.py`。每个入口有 73 组 `manager-*` 反例和对照。离线文件前缀是 `offline-`，受控 API 文件前缀是 `api-`。检查退出码、JSON 和 Markdown。
+
+1. 普通引用不能建立管理关系。对零实例、部分副本和滚动发布，分别测试 `ordinary`、`legacy`、标记缺失或无效、类型缺失及两个控制器的情况。证据不全时不得判零、给出精确上限或输出路径。
+2. 增加或重排普通引用不能改变实际控制器。对比 `base`、`first`、`last`、`implicit`。另用 `external-rs-*` 和 `external-pod-*` 确认其他控制器管理的对象不能填补目标副本。
+3. 真实控制器证据丢失后不能把外部 RS 提升为零实例佐证。对比 `complete`、`lost-counts-present`、`lost-first`、`lost-last` 和 `lost-control`。再删除管理引用或标记，并与显式截断对照。
+
+R01–R05、smoke 和用于验证其他规则的合成输入显式提供 `controller: true`，原有期望结果不变。无标记旧快照由 `legacy` 单独验证。E01–E04 集群快照保留原始引用。

@@ -12,7 +12,7 @@
         "name": "payments-api-demo",
         "namespace": "evaluation",
         "uid": "rs-current",
-        "ownerReferences": [{"kind": "Deployment", "name": "payments-api", "uid": "deployment-2"}]
+        "ownerReferences": [{"controller": true, "kind": "Deployment", "name": "payments-api", "uid": "deployment-2"}]
       },
       "spec": {"replicas": 1}
     }

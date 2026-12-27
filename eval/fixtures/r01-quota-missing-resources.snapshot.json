@@ -20,6 +20,7 @@
         "uid": "rs-1",
         "ownerReferences": [
           {
+            "controller": true,
             "uid": "deployment-1",
             "kind": "Deployment",
             "name": "payments-api"

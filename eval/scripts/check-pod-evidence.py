@@ -331,7 +331,7 @@ def terminal_quota():
                     "name": "terminal-pod",
                     "namespace": case["ns"],
                     "uid": "terminal-pod",
-                    "ownerReferences": [{"kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
+                    "ownerReferences": [{"controller": True, "kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
                 },
                 "status": {"phase": phase},
             })
@@ -445,7 +445,7 @@ def missing_state_cases():
             rs = case["replicasets"][0]["metadata"]
             pod = {"metadata": {
                 "uid": "old", "name": "old", "namespace": case["ns"],
-                "ownerReferences": [{"kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
+                "ownerReferences": [{"controller": True, "kind": "ReplicaSet", "uid": rs["uid"], "name": rs["name"]}],
             }}
             if status is not None:
                 pod["status"] = status
@@ -972,7 +972,7 @@ def namespace_cases(replay):
         ns = "other" if mode == "outside" else case["ns"]
         case["pods"].append({
             "metadata": {"name": "job-pod", "uid": "job-pod", "namespace": ns,
-                         "ownerReferences": [{"kind": "Job", "name": "job", "uid": "job"}]},
+                         "ownerReferences": [{"controller": True, "kind": "Job", "name": "job", "uid": "job"}]},
             "status": {"phase": phase},
         })
         q = case["quotas"][0]
@@ -1011,6 +1011,91 @@ def namespace_cases(replay):
         replay("nsquota-zero-" + mode, case, expected, ())
 
 
+def management_cases(replay):
+    # Ordinary dependencies cannot prove management or override a real
+    # controller. Probe both levels of the chain and the rollout model.
+    for role, seed, expected in (
+        ("empty-rs", fixture("e04-foreign-workload"), "zero"),
+        ("active-rs", two_ready(), "partial"),
+        ("active-pod", two_ready(), "partial"),
+        ("roll-rs", fixture("rollout-a-full"), "blocked"),
+        ("roll-pod", fixture("rollout-a-full"), "blocked"),
+    ):
+        source = "replicasets" if role.endswith("rs") else "pods"
+        real = seed[source][0]["metadata"]["ownerReferences"][0]
+        assert real["controller"] is True
+        # A same-name dependency with a different UID must not trigger a
+        # target identity conflict or a dangling controller-chain warning.
+        extra = dict(real, uid="auxiliary", controller=False)
+        omitted = {k: v for k, v in real.items() if k != "controller"}
+        implicit = {k: v for k, v in extra.items() if k != "controller"}
+        for variant, refs, valid in (
+            ("base", [real], True),
+            ("first", [extra, real], True),
+            ("last", [real, extra], True),
+            ("implicit", [implicit, real], True),
+            ("ordinary", [dict(real, controller=False)], False),
+            ("legacy", [omitted], False),
+            ("lost-flag", [omitted, extra], False),
+            ("malformed", [dict(real, controller="true")], False),
+            ("null", [dict(real, controller=None)], False),
+            ("no-kind", [{k: v for k, v in real.items() if k != "kind"}], False),
+            ("double-first", [dict(extra, controller=True), real], False),
+            ("double-last", [real, dict(extra, controller=True)], False),
+        ):
+            case = copy.deepcopy(seed)
+            case[source][0]["metadata"]["ownerReferences"] = refs
+            replay(f"manager-{role}-{variant}", case, expected if valid else "ambiguous", ())
+
+    # Reproduce the two-Ready regression. Only the external RS survives a
+    # silent partial capture. Its auxiliary link must never prove zero.
+    healthy = two_ready()
+    healthy.update(events=[], quotas=[], limit_ranges=[])
+    dep = healthy["deployment"]
+    actual = healthy["replicasets"][0]
+    for obj in (dep, actual):
+        obj["spec"]["replicas"] = 2
+        obj["status"].pop("conditions", None)
+    dep["status"]["unavailableReplicas"] = 0
+    external = copy.deepcopy(actual)
+    external["metadata"].update(name="batch-rs", uid="batch-rs")
+    external["status"] = {"observedGeneration": 1, "replicas": 0}
+    target = actual["metadata"]["ownerReferences"][0]
+    aux = dict(target, controller=False)
+    manager = dict(target, uid="batch-dep", name="batch-api")
+    external["metadata"]["ownerReferences"] = [aux, manager]
+    healthy["replicasets"].append(external)
+    replay("manager-complete", copy.deepcopy(healthy), "healthy", ())
+    healthy["pods"] = []
+    healthy["replicasets"] = [external]
+    replay("manager-lost-counts-present", copy.deepcopy(healthy), "gap", ())
+    dep["status"] = {"observedGeneration": 1}
+    for variant, refs in (
+        ("control", [manager]), ("first", [aux, manager]), ("last", [manager, aux]),
+        ("lost", [aux]), ("flag", [aux, {k: v for k, v in manager.items() if k != "controller"}]),
+        ("implicit", [{k: v for k, v in aux.items() if k != "controller"}]),
+        ("truncated", [aux, manager]),
+    ):
+        case = copy.deepcopy(healthy)
+        case["replicasets"][0]["metadata"]["ownerReferences"] = refs
+        if variant == "truncated":
+            case["data_status"]["pods"] = {"state": "truncated", "seen": 0}
+        replay("manager-lost-" + variant, case, "gap", ())
+
+    for role in ("rs", "pod"):
+        # The target UID is present, but it is not the controller.
+        for order in ("first", "last"):
+            case = two_ready()
+            source = "replicasets" if role == "rs" else "pods"
+            meta = case[source][0]["metadata"]
+            auxiliary = dict(meta["ownerReferences"][0], controller=False)
+            owner = dict(auxiliary, uid="external", name="batch", controller=True)
+            if role == "pod":
+                owner.update(kind="Job", apiVersion="batch/v1")
+            meta["ownerReferences"] = [auxiliary, owner] if order == "first" else [owner, auxiliary]
+            replay(f"manager-external-{role}-{order}", case, "gap", ())
+
+
 def occupancy_cases(replay):
     # Delete namespace and phase independently and together. With a stale
     # quota, losing either observation must not restore a precise estimate.
@@ -1025,7 +1110,7 @@ def occupancy_cases(replay):
             seed = two_ready()
             seed["pods"].append({
                 "metadata": {"name": "job", "uid": "job", "namespace": seed["ns"],
-                             "ownerReferences": [{"kind": "Job", "name": "job", "uid": "job"}]},
+                             "ownerReferences": [{"controller": True, "kind": "Job", "name": "job", "uid": "job"}]},
                 "status": {"phase": "Running"},
             })
         index = 0 if role == "owned" else -1
@@ -1166,6 +1251,7 @@ def run_combinations(replay):
     usage_cases(replay)
     namespace_cases(replay)
     occupancy_cases(replay)
+    management_cases(replay)
     partial_deletions(replay)
     for name, case, expected in identity_cases():
         replay(name, case, expected, ())
@@ -1275,7 +1361,23 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-occupancy-" in label:
+    if "-manager-" in label:
+        assert zero == (expected == "zero"), label
+        assert precise == (expected in ("zero", "partial")), label
+        assert ("insufficient_evidence" in result) == (expected in ("ambiguous", "gap")), label
+        projected = {k for k in result if k.startswith("rollout_")}
+        assert projected == ({"rollout_blocked"} if expected == "blocked" else set()), label
+        if precise:
+            assert "hard ≥3" in result["quota_exceeded"]["detail"] and "hard ≥3" in markdown, label
+        if expected == "ambiguous":
+            assert "controller=true" in markdown, label
+        if expected in ("ambiguous", "gap"):
+            assert "[insufficient_evidence]" in markdown and "[rollout_" not in markdown, label
+            if "-rs-" in label:
+                assert "replicaset_create_failed" not in result and "quota_exceeded" not in result, label
+        if expected == "healthy":
+            assert not result, label
+    elif "-occupancy-" in label:
         assert zero == ("-occupancy-zero-" in label and not label.endswith("truncated")), label
         assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
         assert precise == expected.startswith("hard ≥"), label
@@ -1438,7 +1540,7 @@ def offline_combinations():
 def api_pages():
     snapshot = known_ready_snapshot()
     filler = {
-        "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"uid": "foreign-dep", "kind": "Deployment", "name": "foreign"}]}
+        "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"controller": True, "uid": "foreign-dep", "kind": "Deployment", "name": "foreign"}]}
     }
 
     # Exact page size must not introduce 999 duplicate identities.
