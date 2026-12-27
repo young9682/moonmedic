@@ -945,3 +945,45 @@ test "namespace usage and quota identity gate only quota corroboration" {
     )
   }
 }
+
+///|
+test "unknown namespace usage blocks estimates without changing target counts" {
+  let facts = workload_fixture_facts(
+    @json.parse(REPLICASET_QUOTA),
+    @json.parse(QUOTA_COMPUTE),
+    [],
+    pod_count=1,
+  )
+  let quota = @json.parse(
+    (
+      #|{"metadata":{"name":"compute","namespace":"prod"},"spec":{"hard":{"pods":"10"}}}
+    ),
+  )
+  for path in ["status.phase", "metadata.namespace"] {
+    let gap : @rules.Evidence = {
+      source: "snapshot",
+      resource_kind: "Pod",
+      object_name: "job",
+      field_path: path,
+      observed_value: "null",
+      observed_at: None,
+      resource_version: None,
+    }
+    let findings = @rules.run_snapshot_workload(facts, [quota], namespace_gaps=[
+      gap,
+    ])
+    assert_eq(findings[0].rule_id, "quota_exceeded")
+    assert_false(findings[0].detail.contains("hard ≥"))
+    assert_true(
+      findings
+      .iter()
+      .any(fn(f) {
+        f.rule_id == "insufficient_evidence" &&
+        f.evidence_refs
+        .iter()
+        .any(fn(r) { r.field_path == path && r.object_name == "job" })
+      }),
+    )
+    assert_true(facts.pod_observation() is Positive(1))
+  }
+}

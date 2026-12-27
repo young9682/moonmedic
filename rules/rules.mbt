@@ -932,10 +932,11 @@ pub fn run_snapshot_workload(
   facts : WorkloadFacts,
   quotas : Array[Json],
   namespace_minimum~ : Int32 = 0,
+  namespace_gaps~ : Array[Evidence] = [],
 ) -> Array[Finding] {
   run_workload(
     facts,
-    review_pods_quotas(facts, Some(quotas), namespace_minimum~),
+    review_pods_quotas(facts, Some(quotas), namespace_minimum~, namespace_gaps~),
   )
 }
 

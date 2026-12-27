@@ -217,14 +217,14 @@ fn rollout_finding(
   let additional_refs : Array[@rules.Evidence] = []
   for pod in s.pods {
     let meta = field(pod, "metadata")
-    guard field(meta, "namespace") == Json::string(s.ns) &&
-      field(field(pod, "status"), "phase") is String(phase) else {
-      return Err("Pod 命名空间或阶段缺失")
+    guard namespace_membership(pod, s.ns) is Here else {
+      return Err("Pod 命名空间缺失或不符")
     }
-    if phase == "Succeeded" || phase == "Failed" {
-      continue
+    match pod_occupancy(pod, s.ns) {
+      Excluded => continue
+      Uncertain(_, _) => return Err("Pod 阶段缺失或未知")
+      Occupied => total += 1
     }
-    total = total + 1
     let deleting = field(meta, "deletionTimestamp") is String(_)
     if controller_uid(pod, "ReplicaSet") is Some(uid) && owned.contains(uid) {
       if deleting {

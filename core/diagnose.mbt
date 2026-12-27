@@ -51,10 +51,12 @@ fn identity_conflict(
   }
   // Legacy snapshots may omit the namespace on individual objects.
   let ns = field(meta, "namespace")
-  if ns != Json::null() && ns != Json::string(snapshot.ns) {
+  if snapshot.ns.trim().is_empty() ||
+    namespace_conflict(deployment, snapshot.ns) {
     return Some(("metadata.namespace", ns.stringify()))
   }
   guard @rules.object_uid(deployment) is Some(uid) else { return None }
+  let owned : Map[String, Bool] = Map([])
   for rs in snapshot.replicasets {
     let rs_meta = field(rs, "metadata")
     guard field(rs_meta, "ownerReferences") is Array(refs) else { continue }
@@ -66,6 +68,15 @@ fn identity_conflict(
       let kind = field(reference, "kind")
       let same_name = owner_name == Json::string(snapshot.target_name)
       let same_uid = owner == uid
+      if same_uid {
+        let rs_ns = field(rs_meta, "namespace")
+        if namespace_conflict(rs, snapshot.ns) {
+          return Some(("ReplicaSet.metadata.namespace", rs_ns.stringify()))
+        }
+        if @rules.object_uid(rs) is Some(id) {
+          owned[id] = true
+        }
+      }
       let deployment_ref = match kind {
         String(value) => value.trim().is_empty() || value == "Deployment"
         _ => true
@@ -95,6 +106,21 @@ fn identity_conflict(
             "RS \{rs_name} → \{owner_name.stringify()} UID=\{owner}，Deployment UID=\{uid}",
           ),
         )
+      }
+    }
+  }
+  for pod in snapshot.pods {
+    if namespace_membership(pod, snapshot.ns) is Elsewhere &&
+      field(field(pod, "metadata"), "ownerReferences") is Array(refs) {
+      for reference in refs {
+        if field(reference, "uid") is String(id) && owned.contains(id) {
+          return Some(
+            (
+              "Pod.metadata.namespace",
+              field(field(pod, "metadata"), "namespace").stringify(),
+            ),
+          )
+        }
       }
     }
   }
@@ -165,6 +191,7 @@ fn diagnose_workload(
     },
   )
   let terminating_by_rs : Map[String, Int32] = Map([])
+  let namespace_gaps : Array[@rules.Evidence] = []
   let (
     pod_count,
     non_terminal_pod_count,
@@ -175,9 +202,19 @@ fn diagnose_workload(
     scoped_replicasets,
     snapshot.pods,
     snapshot.ns,
+    namespace_gaps,
     terminating_by_rs,
   )
   check_owner_chains(snapshot.replicasets, snapshot.pods, ownership_gaps)
+  // Missing namespace evidence on a target RS remains a gap even if
+  // the Deployment namespace was omitted in the same legacy snapshot.
+  if scoped_replicasets
+    .iter()
+    .any(fn(rs) { namespace_membership(rs, snapshot.ns) is Unspecified }) {
+    ownership_gaps.push(
+      "归属 ReplicaSet metadata.namespace 缺失，无法佐证副本数",
+    )
+  }
   let deployment_status_known = snapshot.deployment is Some(raw) &&
     has_replica_counts(raw, "updatedReplicas")
   let rs_status_known = !scoped_replicasets.is_empty() &&
@@ -247,6 +284,7 @@ fn diagnose_workload(
     { ..facts, ns: snapshot.ns, },
     snapshot.quotas,
     namespace_minimum~,
+    namespace_gaps~,
   )
   let notes = clone_notes(snapshot.notes)
   if scoped_by_uid &&
@@ -491,6 +529,7 @@ fn count_owned_pods(
   replicasets : Array[Json],
   pods : Array[Json],
   ns : String,
+  namespace_gaps : Array[@rules.Evidence],
   terminating_by_rs : Map[String, Int32],
 ) -> (
   Int32,
@@ -541,10 +580,23 @@ fn count_owned_pods(
     // Quota covers other controllers too. Keep this lower bound separate
     // from the target count used to compute the replica deficit.
     let status = field(pod, "status")
-    if field(field(pod, "metadata"), "namespace") == Json::string(ns) {
-      match field(status, "phase") {
-        String("Running") | String("Pending") => namespace_minimum += 1
-        _ => ()
+    match pod_occupancy(pod, ns) {
+      Occupied => namespace_minimum += 1
+      Excluded => ()
+      Uncertain(path, value) => {
+        let name = match field(field(pod, "metadata"), "name") {
+          String(name) => name
+          _ => uid
+        }
+        namespace_gaps.push({
+          source: "snapshot",
+          resource_kind: "Pod",
+          object_name: name,
+          field_path: path,
+          observed_value: value.stringify(),
+          observed_at: None,
+          resource_version: None,
+        })
       }
     }
     for uid in uids {

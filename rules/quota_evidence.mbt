@@ -12,6 +12,7 @@ fn review_pods_quotas(
   facts : WorkloadFacts,
   raw : Array[Json]?,
   namespace_minimum~ : Int32 = 0,
+  namespace_gaps~ : Array[Evidence] = [],
 ) -> PodsQuotaReview {
   let review : PodsQuotaReview = {
     invalid_identity: {},
@@ -155,6 +156,15 @@ fn review_pods_quotas(
           observed_value=namespace_minimum.to_string(),
         ),
       )
+    }
+    // Keep namespace uncertainty separate from target ownership. A
+    // verified zero and the original rejection can both remain valid.
+    if !scoped && relevant && !namespace_gaps.is_empty() {
+      let first = namespace_gaps[0]
+      review.reasons.push(
+        "ResourceQuota/\{name} 命名空间占用不明：\{namespace_gaps.length()} 个 Pod 证据不全，首个为 Pod/\{first.object_name} 的 \{first.field_path}",
+      )
+      review.refs.push(first)
     }
     if review.reasons.length() > before {
       review.blocked[name] = true

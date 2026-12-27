@@ -155,7 +155,7 @@ test "Pod event identity rejects mismatches and accepts legacy references" {
 test "foreign workload events are not attributed to the target" {
   let snapshot = @snapshot.ClusterSnapshot::from_json(
     @json.parse(
-      "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"name\":\"payments-api\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},\"replicasets\":[{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},{\"metadata\":{\"name\":\"other-workload-abc\",\"uid\":\"rs-other\",\"ownerReferences\":[{\"uid\":\"dep-other\",\"kind\":\"Deployment\",\"name\":\"other-workload\"}]},\"spec\":{\"replicas\":1},\"status\":{\"readyReplicas\":1}}],\"pods\":[{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p1\",\"uid\":\"p1-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}},{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p2\",\"uid\":\"p2-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}}],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: other, requested: pods=1, used: pods=5, limited: pods=5\",\"type\":\"Warning\",\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"other-workload-abc\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\",\"namespace\":\"prod\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"5\"}}}]}",
+      "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"name\":\"payments-api\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},\"replicasets\":[{\"metadata\":{\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\"}]},\"spec\":{\"replicas\":2},\"status\":{\"readyReplicas\":2}},{\"metadata\":{\"name\":\"other-workload-abc\",\"uid\":\"rs-other\",\"ownerReferences\":[{\"uid\":\"dep-other\",\"kind\":\"Deployment\",\"name\":\"other-workload\"}]},\"spec\":{\"replicas\":1},\"status\":{\"readyReplicas\":1}}],\"pods\":[{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p1\",\"uid\":\"p1-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}},{\"status\":{\"phase\":\"Running\"},\"metadata\":{\"name\":\"p2\",\"uid\":\"p2-uid\",\"ownerReferences\":[{\"uid\":\"rs-1\"}]}}],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: other, requested: pods=1, used: pods=5, limited: pods=5\",\"type\":\"Warning\",\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"other-workload-abc\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\",\"namespace\":\"prod\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"5\"}}}]}",
     ),
   ).unwrap()
   let result = @core.diagnose(snapshot)
@@ -276,6 +276,27 @@ test "a different Deployment UID without a name cannot prove foreign ownership" 
     )
     let s = @snapshot.ClusterSnapshot::from_json(@json.parse(raw)).unwrap()
     let result = @core.diagnose(s)
+    assert_eq(result.diagnosis.phase, "Unknown")
+    assert_eq(finding_ids(result.diagnosis.findings), ["insufficient_evidence"])
+    inspect(result.workload_facts is None, content="true")
+  }
+}
+
+///|
+test "cross-namespace ownership cannot corroborate a Deployment" {
+  for (rs_ns, pod_ns) in [("elsewhere", "prod"), ("prod", "elsewhere")] {
+    let raw = @json.parse(
+      (
+        $|{"ns":"prod","target_kind":"Deployment","target_name":"web",
+        $| "deployment":{"metadata":{"uid":"d","name":"web","namespace":"prod"},"spec":{"replicas":1}},
+        $| "replicasets":[{"metadata":{"uid":"r","namespace":"\{rs_ns}","ownerReferences":[{"uid":"d"}]}}],
+        $| "pods":[{"metadata":{"uid":"p","namespace":"\{pod_ns}","ownerReferences":[{"uid":"r"}]}}],
+        $| "events":[],"quotas":[]}
+      ),
+    )
+    let result = @core.diagnose(
+      @snapshot.ClusterSnapshot::from_json(raw).unwrap(),
+    )
     assert_eq(result.diagnosis.phase, "Unknown")
     assert_eq(finding_ids(result.diagnosis.findings), ["insufficient_evidence"])
     inspect(result.workload_facts is None, content="true")
