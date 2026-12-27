@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import zipfile
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
@@ -1323,7 +1324,73 @@ def ready_deletions(replay):
         replay(f"readygrid-{mask:09b}", sample, "gap", ())
 
 
+def recovery_cases(replay):
+    # The release archive is checked into Git. Replay unchanged kind objects
+    # before deriving controls, including the second Deployment in the 1/1 run.
+    archive = ROOT / "eval/results/mooncakes-0.1.23-rollout-evidence.zip"
+    with zipfile.ZipFile(archive) as z:
+        for size, prefix in ((3, ""), (1, "fixed-quota-")):
+            label = f"recovery-{size}-"
+            blocked = json.loads(z.read(prefix + "blocked.json"))
+            done = json.loads(z.read(prefix + "recovered.json"))
+            assert done["deployment"]["status"]["updatedReplicas"] == size
+            assert done["deployment"]["status"]["availableReplicas"] == size
+            assert blocked["deployment"]["status"]["availableReplicas"] == size
+            replay(label + "blocked", blocked, "blocked", ())
+            replay(label + "done", done, "done", ())
+
+            clean = copy.deepcopy(done)
+            clean["events"] = [e for e in clean["events"] if e["reason"] != "FailedCreate"]
+            replay(label + "clean", clean, "clean", ())
+
+            # A feasible future path is not proof of recovery.
+            plan = copy.deepcopy(blocked)
+            for q in plan["quotas"]:
+                q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = "6"
+            replay(label + "plan", plan, "plan", ())
+
+            partial = copy.deepcopy(done)
+            del partial["deployment"]["status"]["updatedReplicas"]
+            replay(label + "unknown", partial, "unknown", ())
+
+            conflict = copy.deepcopy(done)
+            dep_uid = conflict["deployment"]["metadata"]["uid"]
+            active = next(rs for rs in conflict["replicasets"] if rs["spec"]["replicas"]
+                          and any(ref["uid"] == dep_uid for ref in rs["metadata"]["ownerReferences"]))
+            active["status"]["conditions"] = [{
+                "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
+                "message": "exceeded quota: slots, requested: pods=1, used: pods=5, limited: pods=5",
+            }]
+            replay(label + "conflict", conflict, "conflict", ())
+
+
+def check_recovery(label, expected, result, markdown):
+    history = "historical_failed_create"
+    assert (history in result) == (f"[{history}]" in markdown) == (expected == "done"), label
+    if expected in ("done", "clean"):
+        assert "已达到替换目标" in result["rollout_reachable"]["detail"], label
+        assert ("quota_at_capacity" in result) == ("-recovery-1-" in label), label
+        assert not any(f["layer"] in ("root_cause", "mechanism") for f in result.values()), label
+        for rule in ("quota_exceeded", "limitrange_reject", "replicaset_create_failed"):
+            assert rule not in result and f"[{rule}]" not in markdown, label
+        if expected == "done":
+            record = result[history]
+            assert record["layer"] == "related" and "历史创建失败" in markdown, label
+            refs = record["evidence_refs"]
+            assert any(r["source"] == "events" and r.get("observed_at")
+                       and "exceeded quota" in r["observed_value"] for r in refs), label
+            assert any(r["field_path"] == "status.updatedReplicas" for r in refs), label
+    elif expected in ("blocked", "plan", "conflict"):
+        assert result["quota_exceeded"]["layer"] == "root_cause", label
+        assert "replicaset_create_failed" in result, label
+        if expected == "blocked":
+            assert "rollout_blocked" in result, label
+        if expected == "plan":
+            assert "存在完成替换的路径" in result["rollout_reachable"]["detail"], label
+
+
 def run_combinations(replay):
+    recovery_cases(replay)
     event_cases(replay)
     ready_deletions(replay)
     target_deletions(replay)
@@ -1440,7 +1507,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-eventuid-" in label:
+    if "-recovery-" in label:
+        check_recovery(label, expected, result, markdown)
+    elif "-eventuid-" in label:
         quota = "-r05-" in label
         rule = "quota_exceeded" if quota else "limitrange_reject"
         verified = expected in ("current", "condition")

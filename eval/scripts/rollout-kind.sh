@@ -73,7 +73,8 @@ proxy=$!
 trap 'kill "$proxy" "$watcher" 2>/dev/null || true' EXIT
 for _ in {1..20}; do curl -fsS http://127.0.0.1:8001/version >/dev/null && break; sleep 1; done
 MOONMEDIC_SERVER=http://127.0.0.1:8001 "${cli[@]}" --deployment "$ns" web --json >"$out/live-diagnosis.json"
-jq -e 'any(.findings[]; .rule_id=="rollout_blocked")' "$out/live-diagnosis.json" >/dev/null
+jq -e 'any(.findings[]; .rule_id=="rollout_blocked")
+  and any(.findings[]; .rule_id=="quota_exceeded" and .layer=="root_cause")' "$out/live-diagnosis.json" >/dev/null
 jq -e 'any(.findings[] | select(.rule_id=="rollout_blocked") | .evidence[];
   contains("maxSurge=1，maxUnavailable=0"))' "$out/live-diagnosis.json" >/dev/null
 jq -e --arg history "$history" 'any(.findings[] | select(.rule_id=="rollout_blocked") | .evidence_refs[];
@@ -109,12 +110,32 @@ if ! "${k[@]}" rollout status deployment/web --timeout=240s; then
   "${k[@]}" get events --sort-by=.metadata.creationTimestamp
   exit 1
 fi
-for _ in {1..30}; do
-  capture recovered
-  if jq -e '(.pods|length)==4 and all(.quotas[]; .status.used.pods=="4")
-    and all(.pods[]; .metadata.deletionTimestamp==null)' "$out/recovered.json" >/dev/null; then break; fi
-  sleep 2
-done
+# Test the classification as well as the search result. Waiting for Pod
+# deletion and quota accounting avoids capturing an intermediate transition.
+check_recovered() {
+  local name=$1 size=$2 used=$3 snapshot=$4 report=$5
+  for _ in {1..30}; do
+    bash eval/scripts/capture-snapshot.sh rollout "$name" "$snapshot"
+    if jq -e --arg used "$used" --argjson size "$size" '
+      .deployment.status.updatedReplicas==$size and .deployment.status.availableReplicas==$size
+      and .deployment.status.replicas==$size and (.pods|length)==($used|tonumber)
+      and all(.pods[]; .metadata.deletionTimestamp==null)
+      and (.quotas|length)==2 and all(.quotas[]; .status.used.pods==$used)
+      and all(.replicasets[]; .metadata.generation==.status.observedGeneration)
+    ' "$snapshot" >/dev/null; then break; fi
+    sleep 2
+  done
+  "${cli[@]}" --snapshot "$snapshot" --json >"$report"
+  jq -e --argjson size "$size" '
+    any(.findings[]; .rule_id=="rollout_reachable" and (.detail|contains("已达到替换目标")))
+    and any(.findings[]; .rule_id=="historical_failed_create" and .layer=="related"
+      and any(.evidence_refs[]; .source=="events" and (.observed_value|contains("exceeded quota"))))
+    and all(.findings[]; .layer!="root_cause" and .layer!="mechanism"
+      and .rule_id!="quota_exceeded" and .rule_id!="replicaset_create_failed")
+    and (any(.findings[]; .rule_id=="quota_at_capacity") == ($size==1))
+  ' "$report" >/dev/null
+}
+check_recovered web 3 4 "$out/recovered.json" "$out/final-diagnosis.json"
 jq -e '.deployment.status.updatedReplicas==3 and .deployment.status.availableReplicas==3
  and (.quotas | length)==2
  and all(.quotas[]; .status.hard.pods=="5" and .status.used.pods=="4")
@@ -122,8 +143,6 @@ jq -e '.deployment.status.updatedReplicas==3 and .deployment.status.availableRep
  and (.pods|length)==4 and all(.pods[]; .metadata.deletionTimestamp==null)
  and any(.replicasets[]; .spec.template.metadata.annotations["test-revision"]=="new" and .status.availableReplicas==3)
  and all(.replicasets[] | select(.spec.template.metadata.annotations["test-revision"]!="new"); .spec.replicas==0)' "$out/recovered.json" >/dev/null
-"${cli[@]}" --snapshot "$out/recovered.json" --json >"$out/final-diagnosis.json"
-jq -e 'any(.findings[]; .rule_id=="rollout_reachable" and (.detail|contains("已达到替换目标")))' "$out/final-diagnosis.json" >/dev/null
 for phase in before blocked one-raised recovered; do
   jq -c --arg phase "$phase" '{phase:$phase,quotas:[.quotas[]|{name:.metadata.name,status}],rs:[.replicasets[]|{name:.metadata.name,desired:.spec.replicas,available:(.status.availableReplicas//0)}]}' "$out/$phase.json"
 done
@@ -139,7 +158,8 @@ wait_for_quota_denial fixed-quota || {
 }
 bash eval/scripts/capture-snapshot.sh rollout fixed-quota "$out/fixed-quota-blocked.json"
 "${cli[@]}" --snapshot "$out/fixed-quota-blocked.json" --json >"$out/fixed-quota-plan.json"
-jq -e 'any(.findings[]; .rule_id=="rollout_blocked"
+jq -e 'any(.findings[]; .rule_id=="quota_exceeded" and .layer=="root_cause")
+  and any(.findings[]; .rule_id=="rollout_blocked"
   and any(.evidence[]; contains("maxUnavailable 至少为 1，最低可用副本数从 1 降到 0"))
   and any(.evidence[]; startswith("放宽 maxUnavailable 后的路径 scale_old_rs(-1)")))' "$out/fixed-quota-plan.json" >/dev/null
 "${k[@]}" patch deployment fixed-quota -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":1}}}}'
@@ -147,7 +167,7 @@ if ! "${k[@]}" rollout status deployment/fixed-quota --timeout=240s; then
   bash eval/scripts/capture-snapshot.sh rollout fixed-quota "$out/fixed-quota-recovery-timeout.json"
   exit 1
 fi
-bash eval/scripts/capture-snapshot.sh rollout fixed-quota "$out/fixed-quota-recovered.json"
+check_recovered fixed-quota 1 5 "$out/fixed-quota-recovered.json" "$out/fixed-quota-final-diagnosis.json"
 jq -e '.deployment.metadata.uid as $uid
  | [.replicasets[] | select(any(.metadata.ownerReferences[]?; .uid==$uid))] as $owned
  | .deployment.status.updatedReplicas==1 and .deployment.status.availableReplicas==1
