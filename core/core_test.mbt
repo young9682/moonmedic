@@ -241,3 +241,28 @@ test "unavailable Pods list downgrades the workload diagnosis" {
   // The quota root cause survives on its own evidence (event + status.used).
   inspect(list_contains(ids, "quota_exceeded"), content="true")
 }
+
+///|
+test "wrong Deployment name or namespace cannot attach findings to the request" {
+  let s = @snapshot.ClusterSnapshot::from_json(
+    @json.parse(WORKLOAD_SNAPSHOT_FOREIGN),
+  ).unwrap()
+  for input in [{ ..s, target_name: "other-api", }, { ..s, ns: "other", }] {
+    let result = @core.diagnose(input)
+    inspect(result.diagnosis.phase, content="Unknown")
+    assert_eq(finding_ids(result.diagnosis.findings), ["insufficient_evidence"])
+    inspect(result.workload_facts is None, content="true")
+  }
+}
+
+///|
+test "same Deployment name across UIDs is ambiguous even with full Pod lists" {
+  let s = @snapshot.ClusterSnapshot::from_json(
+    @json.parse(
+      WORKLOAD_SNAPSHOT_FOREIGN.replace(old="other-api\"", new="payments-api\""),
+    ),
+  ).unwrap()
+  let result = @core.diagnose(s)
+  inspect(result.diagnosis.phase, content="Unknown")
+  assert_eq(finding_ids(result.diagnosis.findings), ["insufficient_evidence"])
+}

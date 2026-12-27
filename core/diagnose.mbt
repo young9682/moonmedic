@@ -38,12 +38,97 @@ pub fn diagnose(snapshot : @snapshot.ClusterSnapshot) -> SnapshotDiagnosis {
 }
 
 ///|
+/// A GET and subsequent LISTs are separate reads. Do not bind one
+/// incarnation's conditions, quota or events to a different target.
+fn identity_conflict(
+  snapshot : @snapshot.ClusterSnapshot,
+  deployment : Json,
+) -> (String, String)? {
+  let meta = field(deployment, "metadata")
+  let name = field(meta, "name")
+  if name != Json::string(snapshot.target_name) {
+    return Some(("metadata.name", name.stringify()))
+  }
+  // Legacy snapshots may omit the namespace on individual objects.
+  let ns = field(meta, "namespace")
+  if ns != Json::null() && ns != Json::string(snapshot.ns) {
+    return Some(("metadata.namespace", ns.stringify()))
+  }
+  guard @rules.object_uid(deployment) is Some(uid) else { return None }
+  for rs in snapshot.replicasets {
+    let rs_meta = field(rs, "metadata")
+    guard field(rs_meta, "ownerReferences") is Array(refs) else { continue }
+    for ref in refs {
+      guard field(ref, "uid") is String(owner) && @rules.valid_uid(owner) else {
+        continue
+      }
+      let owner_name = field(ref, "name")
+      let kind = field(ref, "kind")
+      let same_name = owner_name == Json::string(snapshot.target_name)
+      let same_uid = owner == uid
+      let deployment_ref = kind == Json::null() ||
+        kind == Json::string("Deployment")
+      if (deployment_ref && same_name && !same_uid) ||
+        (
+          same_uid &&
+          (!deployment_ref || (owner_name != Json::null() && !same_name))
+        ) {
+        let rs_name = field(rs_meta, "name").stringify()
+        return Some(
+          (
+            "ReplicaSet.metadata.ownerReferences",
+            "RS \{rs_name} → \{owner_name.stringify()} UID=\{owner}，Deployment UID=\{uid}",
+          ),
+        )
+      }
+    }
+  }
+  None
+}
+
+///|
 /// Workload path: walk Deployment -> ReplicaSet -> Pod count, then run the
 /// admission/runtime workload rules over the facts.
 fn diagnose_workload(
   snapshot : @snapshot.ClusterSnapshot,
   quotas : Array[@rules.QuotaFact],
 ) -> SnapshotDiagnosis {
+  if snapshot.deployment is Some(dep) &&
+    identity_conflict(snapshot, dep) is Some((path, observed)) {
+    let reason = "目标身份冲突：请求 \{snapshot.ns}/\{snapshot.target_name}，\{path} = \{observed}"
+    return {
+      diagnosis: {
+        ns: snapshot.ns,
+        target: snapshot.target_name,
+        target_kind: "Deployment",
+        phase: "Unknown",
+        findings: [
+          {
+            rule_id: "insufficient_evidence",
+            title: "目标身份冲突，无法确认 Deployment",
+            detail: "请核对目标名称、命名空间和 UID，在控制器稳定后重新采集。",
+            confidence: 0.2,
+            evidence: [reason],
+            evidence_refs: [
+              {
+                source: "snapshot",
+                resource_kind: "Deployment",
+                object_name: snapshot.target_name,
+                field_path: path,
+                observed_value: observed,
+                observed_at: None,
+                resource_version: None,
+              },
+            ],
+          },
+        ],
+        notes: clone_notes(snapshot.notes),
+        summary: None,
+      },
+      pod_facts: None,
+      workload_facts: None,
+    }
+  }
   let deployment_uid = match snapshot.deployment {
     Some(raw) => @rules.object_uid(raw)
     None => None
