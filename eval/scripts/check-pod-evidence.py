@@ -431,7 +431,7 @@ def missing_state_cases():
 
     for name in ("deployment", "rs"):
         case = copy.deepcopy(base)
-        case["deployment"]["status"] = {"replicas": 0} if name == "deployment" else {}
+        case["deployment"]["status"] = {"replicas": 0, "observedGeneration": 1} if name == "deployment" else {}
         case["replicasets"][0]["status"] = {"replicas": 0} if name == "rs" else {}
         yield "controller-zero-" + name, case, "zero" if name == "deployment" else "旧 ReplicaSet 漏采"
 
@@ -587,6 +587,69 @@ def revision_cases():
         yield f"revision-size-{n}", case, "未覆盖" if n == 1 else "旧 ReplicaSet 漏采"
 
 
+def generation_cases():
+    # Both controllers report zero. The old RS and its three Pods were lost
+    # without a page marker. Change only the freshness of the retained counts.
+    lost = fixture("rollout-a-full")
+    lost.setdefault("limit_ranges", [])
+    lost["pods"] = []
+    lost["replicasets"].pop()
+    dep, rs = lost["deployment"], lost["replicasets"][0]
+    rs["spec"]["replicas"] = 3
+    for obj, generation in ((dep, 3), (rs, 2)):
+        obj["metadata"]["generation"] = generation
+        obj["status"] = {"observedGeneration": generation, "replicas": 0}
+    yield "generation-current", lost, "zero"
+    for stale in ("dep", "rs", "both"):
+        case = copy.deepcopy(lost)
+        if stale != "rs":
+            case["deployment"]["status"]["observedGeneration"] = 2
+        if stale != "dep":
+            case["replicasets"][0]["status"]["observedGeneration"] = 1
+        yield f"generation-stale-{stale}", case, "状态过期"
+        for source in ("replicasets", "pods"):
+            page = copy.deepcopy(case)
+            page["data_status"] = {source: {"state": "truncated", "seen": len(page[source])}}
+            yield f"generation-stale-{stale}-truncated-{source}", page, "状态过期"
+
+    for owner in ("dep", "rs"):
+        for variant, reason in (("ahead", "代次冲突"), ("missing-current", "代次不完整"),
+                                ("missing-seen", "代次不完整"), ("null", "无效"),
+                                ("fraction", "无效"), ("string", "无效"), ("unsafe", "无效")):
+            case = copy.deepcopy(lost)
+            obj = case["deployment"] if owner == "dep" else case["replicasets"][0]
+            if variant == "missing-current":
+                del obj["metadata"]["generation"]
+            elif variant == "missing-seen":
+                del obj["status"]["observedGeneration"]
+            else:
+                obj["status"]["observedGeneration"] = {
+                    "ahead": 4, "null": None, "fraction": 1.5, "string": "2", "unsafe": 2**53,
+                }[variant]
+            yield f"generation-{owner}-{variant}", case, reason
+
+        # A refusal can still be diagnosed; it cannot justify a precise quota
+        # recommendation when either controller is stale.
+        for scenario in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
+            case = fixture(scenario)
+            if scenario.startswith("e01"):
+                case["deployment"]["status"]["replicas"] = 0
+            obj = case["deployment"] if owner == "dep" else case["replicasets"][0]
+            obj["metadata"]["generation"] = 2
+            yield f"generation-quota-{owner}-{scenario[:3]}", case, "状态过期"
+
+    case = fixture("rollout-a-full")
+    case.setdefault("limit_ranges", [])
+    case["replicasets"][1]["metadata"]["generation"] = 2
+    case["replicasets"][1]["status"]["observedGeneration"] = 1
+    yield "generation-stale-live-old", case, "状态过期"
+
+    case = fixture("e04-foreign-workload")
+    foreign = next(rs for rs in case["replicasets"] if rs["status"]["replicas"] > 0)
+    foreign["metadata"]["generation"] = 2
+    yield "generation-foreign", case, "zero"
+
+
 def terminating_cases():
     # Keep the 1/1 quota and actual rejection from E02, remove active counts.
     base = fixture("e02-quota-partial-pods")
@@ -641,6 +704,7 @@ def terminating_cases():
 
 
 def combination_cases():
+    yield from generation_cases()
     yield from revision_cases()
     yield from terminating_cases()
     yield from zero_evidence_cases()
@@ -667,7 +731,7 @@ def combination_cases():
                 case[source] = []
                 case["data_status"] = {source: {"state": state, "seen": 0}}
                 if status != "available":
-                    case["deployment"]["status"] = {} if status == "missing" else {"replicas": 0}
+                    case["deployment"]["status"] = {} if status == "missing" else {"replicas": 0, "observedGeneration": 1}
                 if state == "truncated":
                     expected = "truncated"
                 elif source == "replicasets":
@@ -753,6 +817,24 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if "-generation-" in label:
+        if expected in ("状态过期", "代次冲突"):
+            refs = result["insufficient_evidence"]["evidence_refs"]
+            for kind, objects in (("Deployment", [case["deployment"]]), ("ReplicaSet", case["replicasets"])):
+                for obj in objects:
+                    current = obj["metadata"].get("generation")
+                    seen = obj["status"].get("observedGeneration")
+                    if current == seen:
+                        continue
+                    pairs = {(r["field_path"], r["observed_value"]) for r in refs
+                             if r["resource_kind"] == kind and r["object_name"] == obj["metadata"]["name"]}
+                    assert {("metadata.generation", str(current)),
+                            ("status.observedGeneration", str(seen))} <= pairs, label
+            assert "hard ≥" not in markdown, label
+        if "-truncated-" in label:
+            assert "truncated" in markdown, label
+        if "-generation-quota-" in label:
+            assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
     if expected == "旧 ReplicaSet 漏采":
         assert "hard ≥" not in markdown, label
         refs = result["insufficient_evidence"]["evidence_refs"]

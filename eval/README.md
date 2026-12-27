@@ -25,6 +25,8 @@
 
 R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留各自的创建失败、配额归因和排除项，同时要求 `insufficient_evidence` 并禁止 `workload_no_pods`。E01、E03 的唯一归属 RS 与目标同规模、实际副本为零，Deployment 和 RS 的 revision、generation、observedGeneration 均为 1，可在首次发布时佐证零实例。缺少 Deployment 总数时，滚动发布仅凭新版期望数达到或超过目标不能判零。
 
+代次回归分别改变 Deployment 和归属 RS 的 `metadata.generation`、`status.observedGeneration`，覆盖旧 RS 漏采、列表截断、配额拒绝和外来 RS。代次只能在同一对象内比较。存在过期、倒置或无效值时保留可核实的拒绝，暂停判零、精确缺口和路径推演。
+
 ## 前置条件
 
 - MoonBit 工具链、项目依赖、Bash 与 Python 3
