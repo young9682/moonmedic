@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.17 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.18 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -149,7 +149,8 @@ moon run cmd/main -- prod payments-api
 `insufficient_evidence` 的完整报告，再以退出码 `1` 结束。显式指定 Deployment
 和从 Pod 回退到同名 Deployment 时均适用。
 
-当请求名称或命名空间与返回的 Deployment 冲突，或发现同名 Deployment 的不同 UID 时，报告仅包含 `insufficient_evidence`，退出码为 `1`。请在对象稳定后重新采集。只有终态 Pod 时，精确估算配额仍需控制器佐证非终态 Pod 数为零。
+当请求名称或命名空间与返回的 Deployment 冲突，发现同名 Deployment 的不同 UID，或 RS 指向不同 Deployment UID 却缺少有效归属名称时，报告仅包含 `insufficient_evidence`，退出码为 `1`。请在对象稳定后重新采集。
+若观察到的非终态 Pod 数大于零但少于目标，Deployment 和各归属 RS 的代次须完整且各自一致，实际副本数须与观察到的活动 Pod 相符。否则仅报告观察下限，保留有依据的配额拒绝，暂停精确估算和路径推演。例如目标 3、配额 2/2、两副本就绪时建议 `hard ≥3`。漏采一个 Pod 且控制器计数缺失时，不会误报 `hard ≥4`。只有终态 Pod 时，精确估算仍需控制器佐证非终态 Pod 数为零。
 
 `--snapshot` 缺路径、文件不可读、JSON 无效、结构错误或目标类型不受支持时退出 `1`。加 `--json` 可读取 `error.code` 和 `error.message`。目标可读但列表证据不完整时（如 Pod LIST 403），工具仍可生成部分诊断，调用方应检查 `findings`。
 
@@ -177,8 +178,10 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 73 个测试
+moon test          # 75 个测试
 bash eval/scripts/run-all.sh
+python -X utf8 eval/scripts/check-pod-evidence.py
+python -X utf8 eval/scripts/check-rollout-inputs.py
 ```
 
 PR 和 `main` 推送在 Ubuntu、Windows 上执行同一套原生检查、构建、单测和 CLI 回归，并检查 `core`、`rules`、`snapshot` 的依赖边界。Linux 额外用 kind 验证真实权限拒绝与滚动发布。手动触发 CI 时，两个平台都在空目录从 Mooncakes 安装指定版本，再以安装版执行 CLI 验证。
