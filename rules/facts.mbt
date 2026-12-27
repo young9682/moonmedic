@@ -446,11 +446,10 @@ fn check_generation(
         "\{kind}/\{name} 代次冲突：status.observedGeneration = \{seen}，高于 metadata.generation = \{current}",
       )
     (Some(_), Some(_)) => ()
-    // Dropping the last generation field must not restore a zero claim.
-    // Apply the same prerequisite even when the RS total was also lost.
+    // Removing generation evidence cannot restore a precise deficit.
     _ if require_current =>
       gaps.push(
-        "\{kind}/\{name} 代次不完整，确认非终态 Pod 数为零需要 metadata.generation 和 status.observedGeneration",
+        "\{kind}/\{name} 代次不完整，核实副本缺口需要 metadata.generation 和 status.observedGeneration",
       )
     _ => ()
   }
@@ -554,7 +553,7 @@ pub fn WorkloadFacts::from_deployment(
       name,
       counters,
       gaps,
-      desired > 0 && needs_zero_proof,
+      desired > non_terminal,
     )
     ready = counts.get("status.readyReplicas").unwrap_or(0)
     available = counts.get("status.availableReplicas").unwrap_or(0)
@@ -563,6 +562,21 @@ pub fn WorkloadFacts::from_deployment(
       .get("status.terminatingReplicas")
       .unwrap_or(0)
     deployment_total_zero = counts.get("status.replicas") is Some(0)
+    // A non-empty list can still omit active Pods. Before computing a
+    // shortfall, corroborate its active subset at both controller levels.
+    if non_terminal > 0 && desired > non_terminal {
+      match counts.get("status.replicas") {
+        None =>
+          gaps.push(
+            "部分副本缺少 Deployment status.replicas，无法确认活动副本数",
+          )
+        Some(total) if total != active =>
+          gaps.push(
+            "观测冲突：Deployment status.replicas = \{total}，观察到 \{active} 个活动 Pod",
+          )
+        _ => ()
+      }
+    }
     if fields.get("status") is Some(Object(status)) {
       conditions = conditions_from_json(Json::object(status))
       // Available=True is not a ready count. It only rules out totals below
@@ -596,6 +610,8 @@ pub fn WorkloadFacts::from_deployment(
     gaps.push("Pods 列表: \{pods_status.label()}")
   }
   let mut terminating = 0L
+  let partial = non_terminal > 0 && desired > non_terminal
+  let mut rs_total = 0L
   let mut rs_reported = 0L
   let mut zero_rs : Json? = None
   let owned : Array[ReplicaSetFact] = []
@@ -621,13 +637,19 @@ pub fn WorkloadFacts::from_deployment(
         rs_name,
         counters,
         gaps,
-        desired > 0 && needs_zero_proof,
+        desired > non_terminal,
       )
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )
-      if counts.get("status.replicas") is Some(0) {
-        zero_rs = Some(raw)
+      match counts.get("status.replicas") {
+        Some(0) => zero_rs = Some(raw)
+        Some(total) => rs_total += total.to_int64()
+        None if partial =>
+          gaps.push(
+            "部分副本缺少 ReplicaSet/\{rs_name} status.replicas，无法确认活动副本数",
+          )
+        None => ()
       }
       let deleting = match object_uid(raw) {
         Some(id) => terminating_by_rs.get(id).unwrap_or(0)
@@ -676,6 +698,11 @@ pub fn WorkloadFacts::from_deployment(
     check_terminating(
       "Deployment", name, deployment_terminating, terminating, gaps,
     )
+    if partial && (owned.is_empty() || rs_total != active.to_int64()) {
+      gaps.push(
+        "观测冲突：部分副本无法由归属 ReplicaSet 总数佐证，观察到 \{active} 个活动 Pod",
+      )
+    }
     // Explicit Deployment totals still require complete lists and no conflicts.
     if desired > 0 &&
       needs_zero_proof &&

@@ -513,8 +513,13 @@ fn rule_quota_exceeded(facts : WorkloadFacts) -> Finding? {
   }
   if recommendations.length() > 0 {
     for counter in facts.replica_evidence {
-      if counter.resource_kind == "Deployment" &&
-        counter.field_path == "spec.replicas" {
+      if (
+          counter.resource_kind == "Deployment" &&
+          counter.field_path == "spec.replicas"
+        ) ||
+        counter.field_path == "status.replicas" ||
+        counter.field_path == "metadata.generation" ||
+        counter.field_path == "status.observedGeneration" {
         refs.push(counter)
       }
     }

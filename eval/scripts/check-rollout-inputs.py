@@ -222,6 +222,18 @@ with TemporaryDirectory() as folder:
         quota["status"]["hard"]["pods"] = limit
         quota["status"]["used"]["pods"] = "2"
         partial["quotas"].append(quota)
+    for controller in (partial["deployment"], new, old):
+        controller["metadata"]["generation"] = 2
+        controller["status"]["observedGeneration"] = 2
+    for kind in ("deployment", "new", "old"):
+        for key in ("replicas", "observedGeneration"):
+            case = deepcopy(partial)
+            obj = case["deployment"] if kind == "deployment" else case["replicasets"][int(kind == "old")]
+            del obj["status"][key]
+            report = diagnose(case, fixture)
+            assert not projections(report) and any(
+                f["rule_id"] == "insufficient_evidence" for f in report["findings"]
+            ), (kind, key)
     projected, = projections(diagnose(partial, fixture))
     assert projected["rule_id"] == "rollout_blocked"
     assert "需调整的配额 slots 2→4、guard-slots 3→4" in projected["evidence"]

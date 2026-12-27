@@ -185,9 +185,18 @@ fn workload_fixture_facts(
     Some(quota) => [quota]
     None => []
   }
+  let dep = @json.parse(DEPLOYMENT_QUOTA)
+  let rs = @json.parse(replicaset_raw.stringify())
+  if pod_count == 1 {
+    for raw in [dep, rs] {
+      if raw is Object(fields) && fields.get("status") is Some(Object(status)) {
+        status["replicas"] = Json::number(1.0)
+      }
+    }
+  }
   @rules.WorkloadFacts::from_deployment(
-    @json.parse(DEPLOYMENT_QUOTA),
-    [replicaset_raw],
+    dep,
+    [rs],
     events~,
     quotas~,
     pod_count~,
@@ -788,4 +797,41 @@ test "empty-but-usable Pods list still supports the missing-pod claim" {
   let ids = finding_rule_ids(facts)
   inspect(list_contains(ids, "workload_no_pods"), content="true")
   inspect(list_contains(ids, "insufficient_evidence"), content="false")
+}
+
+///|
+test "partial totals need current counters from both controller levels" {
+  let dep = @json.parse(
+    (
+      #|{"metadata":{"uid":"dep","generation":1},"spec":{"replicas":3},"status":{"observedGeneration":1,"replicas":1}}
+    ),
+  )
+  let rs = @json.parse(
+    (
+      #|{"metadata":{"uid":"rs","generation":1,"ownerReferences":[{"uid":"dep"}]},"status":{"observedGeneration":1,"replicas":1}}
+    ),
+  )
+  for obj in [dep, rs] {
+    guard obj is Object(o) && o.get("status") is Some(Object(status)) else {
+      fail("fixture")
+    }
+    for key in ["replicas", "observedGeneration"] {
+      for value in [None, Some(0), Some(2), Some(1)] {
+        match value {
+          None => status.remove(key)
+          Some(n) => status[key] = Json::number(n.to_double())
+        }
+        let facts = @rules.WorkloadFacts::from_deployment(
+          dep,
+          [rs],
+          events=[],
+          quotas=[],
+          pod_count=1,
+          pods_status=@snapshot.Available,
+          events_status=@snapshot.Empty,
+        )
+        assert_eq(facts.pod_observation() is Unknown(1), value != Some(1))
+      }
+    }
+  }
 }
