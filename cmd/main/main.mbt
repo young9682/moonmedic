@@ -1,4 +1,19 @@
 ///|
+/// Keep parser and file errors machine-readable even before a target exists.
+fn snapshot_error(json : Bool, code : String, message : String) -> Unit {
+  if json {
+    let error = Json::object({
+      "code": Json::string(code),
+      "message": Json::string(message),
+    })
+    println(Json::object({ "error": error }).stringify())
+  } else {
+    println(message)
+  }
+  @sys.exit(1)
+}
+
+///|
 /// moonmedic CLI.
 ///
 /// Usage:
@@ -42,11 +57,15 @@ async fn main {
       json = true
     } else if arg == "--agent" {
       use_agent = true
-    } else if arg == "--snapshot" && i + 1 < args.length() {
+    } else if arg == "--snapshot" {
       // Offline replay: diagnose a recorded ClusterSnapshot JSON file with
       // no cluster, no network and no LLM. Used by the eval harness.
-      snapshot_file = Some(args[i + 1])
-      i = i + 1
+      if i + 1 >= args.length() || args[i + 1].has_prefix("--") {
+        snapshot_file = Some("")
+      } else {
+        snapshot_file = Some(args[i + 1])
+        i = i + 1
+      }
     } else {
       operands.push(arg)
     }
@@ -54,30 +73,50 @@ async fn main {
   }
   match snapshot_file {
     Some(path) => {
+      if path.is_empty() {
+        return snapshot_error(
+          json, "snapshot_argument", "--snapshot 缺少文件路径",
+        )
+      }
       let text = @fs.read_file(path).text() catch {
-        _ => {
-          println("无法读取 snapshot 文件:\{path}")
-          return
-        }
+        _ =>
+          return snapshot_error(
+            json,
+            "snapshot_read",
+            "无法读取 snapshot 文件:\{path}",
+          )
       }
       let parsed = @json.parse(text) catch {
-        _ => {
-          println("snapshot 文件不是有效 JSON:\{path}")
-          return
-        }
+        _ =>
+          return snapshot_error(
+            json,
+            "snapshot_json",
+            "snapshot 文件不是有效 JSON:\{path}",
+          )
       }
       let snapshot = match @snapshot.ClusterSnapshot::from_json(parsed) {
         Ok(snapshot) => snapshot
-        Err(message) => {
-          println("snapshot 解析失败:\{message}")
-          return
-        }
+        Err(message) =>
+          return snapshot_error(
+            json,
+            "snapshot_schema",
+            "snapshot 解析失败:\{message}",
+          )
+      }
+      if snapshot.target_kind != "Deployment" && snapshot.target_kind != "Pod" {
+        return snapshot_error(
+          json, "snapshot_schema", "不支持的快照目标类型",
+        )
       }
       let result = @core.diagnose(snapshot)
       if json {
         println(@report.render_json(result.diagnosis))
       } else {
         println(@report.render_markdown(result.diagnosis))
+      }
+      if result.diagnosis.phase == "Unknown" &&
+        result.diagnosis.target_kind == "Deployment" {
+        @sys.exit(1)
       }
       return
     }
@@ -106,7 +145,7 @@ async fn main {
     } else {
       println(@report.render_markdown(diagnosis))
     }
-    // A failed Deployment GET prevents diagnosis of the target itself.
+    // An unreadable or conflicting Deployment prevents target diagnosis.
     if diagnosis.target_kind == "Deployment" &&
       diagnosis.phase == "Unknown" &&
       diagnosis.findings
