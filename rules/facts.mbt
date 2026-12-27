@@ -388,6 +388,77 @@ fn availability_floor(fields : Map[String, Json], desired : Int32) -> Int32? {
 }
 
 ///|
+/// Generations are local to one object. Never compare a Deployment's
+/// generation with its ReplicaSets', or treat generations as replica counts.
+fn check_generation(
+  fields : Map[String, Json],
+  kind : String,
+  name : String,
+  refs : Array[Evidence],
+  gaps : Array[String],
+  empty_list : Bool,
+) -> Unit {
+  let mut generation : Int64? = None
+  let mut observed : Int64? = None
+  for
+    (section, key) in [
+      ("metadata", "generation"),
+      ("status", "observedGeneration"),
+    ] {
+    guard fields.get(section) is Some(Object(obj)) && obj.get(key) is Some(raw) else {
+      continue
+    }
+    let path = section + "." + key
+    // JSON numbers are doubles. Reject values that cannot be compared exactly.
+    guard raw is Number(n, ..) &&
+      n >= 0.0 &&
+      (section != "metadata" || n > 0.0) &&
+      n <= 9007199254740991.0 &&
+      n.to_int64().to_double() == n else {
+      gaps.push(
+        "\{kind}/\{name} \{path} 无效，无法核实控制器状态代次",
+      )
+      continue
+    }
+    let value = n.to_int64()
+    if section == "metadata" {
+      generation = Some(value)
+    } else {
+      observed = Some(value)
+    }
+    refs.push(
+      evidence_ref(
+        source=if kind == "Deployment" { "deployment" } else { "replicaset" },
+        resource_kind=kind,
+        object_name=name,
+        field_path=path,
+        observed_value=value.to_string(),
+      ),
+    )
+  }
+  match (generation, observed) {
+    (Some(current), Some(seen)) if seen < current =>
+      gaps.push(
+        "\{kind}/\{name} 状态过期：status.observedGeneration = \{seen}，低于 metadata.generation = \{current}",
+      )
+    (Some(current), Some(seen)) if seen > current =>
+      gaps.push(
+        "\{kind}/\{name} 代次冲突：status.observedGeneration = \{seen}，高于 metadata.generation = \{current}",
+      )
+    // Legacy snapshots may omit both fields. A partial pair cannot
+    // corroborate an explicit zero when the owned Pod list is empty.
+    (Some(_), None) | (None, Some(_)) if empty_list &&
+      fields.get("status") is Some(Object(status)) &&
+      status.get("replicas") is Some(Number(total, ..)) &&
+      total == 0.0 =>
+      gaps.push(
+        "\{kind}/\{name} 代次不完整，无法核实 status.replicas = 0",
+      )
+    _ => ()
+  }
+}
+
+///|
 /// A full-sized new RS is not evidence that an older revision is absent.
 /// Only fall back to RS counts for a corroborated initial creation.
 fn observed_first_revision(
@@ -406,21 +477,15 @@ fn observed_first_revision(
     observed == 1.0 else {
     return false
   }
-  for
-    path in [
-      "metadata.annotations[deployment.kubernetes.io/revision]", "metadata.generation",
-      "status.observedGeneration",
-    ] {
-    refs.push(
-      evidence_ref(
-        source=if kind == "Deployment" { "deployment" } else { "replicaset" },
-        resource_kind=kind,
-        object_name=json_sf(meta, "name").unwrap_or(""),
-        field_path=path,
-        observed_value="1",
-      ),
-    )
-  }
+  refs.push(
+    evidence_ref(
+      source=if kind == "Deployment" { "deployment" } else { "replicaset" },
+      resource_kind=kind,
+      object_name=json_sf(meta, "name").unwrap_or(""),
+      field_path="metadata.annotations[deployment.kubernetes.io/revision]",
+      observed_value="1",
+    ),
+  )
   true
 }
 
@@ -478,6 +543,7 @@ pub fn WorkloadFacts::from_deployment(
       ns = json_sf(meta, "namespace").unwrap_or("")
       name = json_sf(meta, "name").unwrap_or("")
     }
+    check_generation(fields, "Deployment", name, counters, gaps, pod_count == 0)
     let counts = read_replica_counts(fields, "Deployment", name, counters, gaps)
     if fields.get("spec") is Some(Object(_)) {
       desired = counts.get("spec.replicas").unwrap_or(1)
@@ -541,6 +607,14 @@ pub fn WorkloadFacts::from_deployment(
       if object_uid(raw) is None {
         gaps.push("ReplicaSet/\{rs_name} 缺少 UID，无法关联 Pod")
       }
+      check_generation(
+        fields,
+        "ReplicaSet",
+        rs_name,
+        counters,
+        gaps,
+        pod_count == 0,
+      )
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )

@@ -274,6 +274,34 @@ test "subset zeros, conditions and failed creates cannot certify zero" {
 }
 
 ///|
+test "only matching per-object generations can corroborate explicit zero totals" {
+  for (dep_seen, rs_seen) in [(3, 2), (2, 2), (3, 1), (2, 1), (4, 2), (3, 3)] {
+    let dep = @json.parse(
+      (
+        $|{"metadata":{"uid":"dep","generation":3},"spec":{"replicas":3},"status":{"observedGeneration":\{dep_seen},"replicas":0}}
+      ),
+    )
+    let rs = @json.parse(
+      (
+        $|{"metadata":{"uid":"new","ownerReferences":[{"uid":"dep"}],"generation":2},"spec":{"replicas":3},"status":{"observedGeneration":\{rs_seen},"replicas":0}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [rs],
+      events=[],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Empty,
+    )
+    let current = dep_seen == 3 && rs_seen == 2
+    inspect(facts.pod_missing == current, content="true")
+    inspect((facts.pod_observation() is Unknown(0)) == !current, content="true")
+  }
+}
+
+///|
 test "multiple RS totals cannot replace the Deployment total during a rollout" {
   let dep = @json.parse(
     (
