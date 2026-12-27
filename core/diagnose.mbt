@@ -235,7 +235,7 @@ fn diagnose_workload(
       unavailable
     }
   }
-  let findings = @rules.run_all_workload(facts)
+  let findings = @rules.run_snapshot_workload(facts, snapshot.quotas)
   let notes = clone_notes(snapshot.notes)
   if scoped_by_uid &&
     scoped_replicasets.length() >= 2 &&

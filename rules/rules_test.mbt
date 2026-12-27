@@ -864,3 +864,44 @@ test "unknown desired replicas are distinct from explicit zero and positive targ
     assert_eq(facts.pod_missing, expected == Some(3))
   }
 }
+
+///|
+test "quota disagreement suppresses estimates but preserves verified Pod counts and denials" {
+  let facts = workload_fixture_facts(
+    @json.parse(REPLICASET_QUOTA),
+    @json.parse(QUOTA_COMPUTE),
+    [],
+    pod_count=1,
+  )
+  for (limit, valid) in [("10", true), ("11", false), ("invalid", false)] {
+    let raw = @json.parse(
+      (
+        $|{"metadata":{"name":"compute"},"spec":{"hard":{"pods":"\{limit}"}}}
+      ),
+    )
+    let results = @rules.run_snapshot_workload(facts, [raw])
+    assert_eq(results[0].rule_id, "quota_exceeded")
+    assert_eq(results[0].detail.contains("hard ≥11"), valid)
+    assert_eq(
+      results.iter().any(fn(f) { f.rule_id == "insufficient_evidence" }),
+      !valid,
+    )
+    inspect(facts.pod_observation() is Positive(1), content="true")
+  }
+  let low = workload_fixture_facts(
+    @json.parse(REPLICASET_QUOTA),
+    @json.parse(
+      (
+        #|{"metadata":{"name":"compute"},"status":{"hard":{"pods":"0"},"used":{"pods":"0"}}}
+      ),
+    ),
+    [],
+    pod_count=1,
+  )
+  let results = @rules.run_all_workload(low)
+  assert_eq(results[0].rule_id, "quota_exceeded")
+  assert_eq(results[0].detail.contains("hard ≥"), false)
+  assert_true(
+    results.iter().any(fn(f) { f.rule_id == "insufficient_evidence" }),
+  )
+}

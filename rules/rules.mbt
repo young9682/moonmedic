@@ -449,7 +449,10 @@ fn append_quota_status(
 ///|
 /// Keep explicit controller denials distinct from present-day saturation.
 /// Status corroborates only a matching quota name and resource delta.
-fn rule_quota_exceeded(facts : WorkloadFacts) -> Finding? {
+fn rule_quota_exceeded(
+  facts : WorkloadFacts,
+  review : PodsQuotaReview,
+) -> Finding? {
   let evidence : Array[String] = []
   let refs : Array[Evidence] = []
   let requested_by_quota : Map[String, Map[String, Double]] = Map([])
@@ -483,6 +486,9 @@ fn rule_quota_exceeded(facts : WorkloadFacts) -> Finding? {
   for quota in facts.quotas {
     if requested_by_quota.get(quota.name) is Some(requests) {
       for resource, request in requests {
+        if resource == "pods" && review.blocked.contains(quota.name) {
+          continue
+        }
         guard quota.used_quantity(resource) is Some(used) &&
           quota.hard_quantity(resource) is Some(hard) &&
           admission_quantity(used.trim()) is Some(used_value) &&
@@ -584,12 +590,18 @@ fn pods_quota_recommendation(
 }
 
 ///|
-fn rule_quota_at_capacity(facts : WorkloadFacts) -> Finding? {
+fn rule_quota_at_capacity(
+  facts : WorkloadFacts,
+  review : PodsQuotaReview,
+) -> Finding? {
   let evidence : Array[String] = []
   let refs : Array[Evidence] = []
   for quota in facts.quotas {
     for pair in quota.hard {
       let (resource, hard) = pair
+      if resource == "pods" && review.blocked.contains(quota.name) {
+        continue
+      }
       if quota.used_quantity(resource) is Some(used) &&
         quantity_saturated(used, hard) {
         append_quota_status(evidence, refs, quota, resource, used, hard)
@@ -833,9 +845,12 @@ fn rule_deployment_stalled(facts : WorkloadFacts) -> Finding? {
 /// collected (or was truncated). This downgrades the diagnosis to
 /// "insufficient evidence" instead of letting "the API said no" read as
 /// "the cluster has none".
-fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
-  let reasons = facts.pod_count_gaps.copy()
-  let refs : Array[Evidence] = []
+fn rule_insufficient_evidence(
+  facts : WorkloadFacts,
+  review : PodsQuotaReview,
+) -> Finding? {
+  let reasons = facts.pod_count_gaps + review.reasons
+  let refs = review.refs.copy()
   for
     (name, status) in [
       ("replicasets", facts.replicasets_status),
@@ -900,48 +915,64 @@ fn rule_insufficient_evidence(facts : WorkloadFacts) -> Finding? {
 }
 
 ///|
-let workload_rule_table : Array[WorkloadRule] = [
-  {
-    id: "quota_exceeded",
-    title: "Quota exhausted",
-    check: rule_quota_exceeded,
-  },
-  {
-    id: "quota_at_capacity",
-    title: "Quota at capacity",
-    check: rule_quota_at_capacity,
-  },
-  {
-    id: "limitrange_reject",
-    title: "LimitRange rejection",
-    check: rule_limitrange_reject,
-  },
-  {
-    id: "replicaset_create_failed",
-    title: "ReplicaSet FailedCreate",
-    check: rule_replicaset_create_failed,
-  },
-  {
-    id: "workload_no_pods",
-    title: "Workload has no Pods",
-    check: rule_workload_no_pods,
-  },
-  {
-    id: "insufficient_evidence",
-    title: "Insufficient evidence",
-    check: rule_insufficient_evidence,
-  },
-  {
-    id: "deployment_stalled",
-    title: "Deployment stalled",
-    check: rule_deployment_stalled,
-  },
-]
+/// Run on already normalized facts, assuming unscoped status limits.
+pub fn run_all_workload(facts : WorkloadFacts) -> Array[Finding] {
+  run_workload(facts, review_pods_quotas(facts, None))
+}
 
 ///|
-/// Run every workload rule, then suppress the weaker quota warning when the
-/// root-cause `quota_exceeded` finding already fired.
-pub fn run_all_workload(facts : WorkloadFacts) -> Array[Finding] {
+/// Check the raw quota specifications as well as the reported usage.
+pub fn run_snapshot_workload(
+  facts : WorkloadFacts,
+  quotas : Array[Json],
+) -> Array[Finding] {
+  run_workload(facts, review_pods_quotas(facts, Some(quotas)))
+}
+
+///|
+/// Run every rule, suppressing capacity warnings when a denial is known.
+fn run_workload(
+  facts : WorkloadFacts,
+  review : PodsQuotaReview,
+) -> Array[Finding] {
+  let workload_rule_table : Array[WorkloadRule] = [
+    {
+      id: "quota_exceeded",
+      title: "Quota exhausted",
+      check: fn(f) { rule_quota_exceeded(f, review) },
+    },
+    {
+      id: "quota_at_capacity",
+      title: "Quota at capacity",
+      check: fn(f) { rule_quota_at_capacity(f, review) },
+    },
+    {
+      id: "limitrange_reject",
+      title: "LimitRange rejection",
+      check: rule_limitrange_reject,
+    },
+    {
+      id: "replicaset_create_failed",
+      title: "ReplicaSet FailedCreate",
+      check: rule_replicaset_create_failed,
+    },
+    {
+      id: "workload_no_pods",
+      title: "Workload has no Pods",
+      check: rule_workload_no_pods,
+    },
+    {
+      id: "insufficient_evidence",
+      title: "Insufficient evidence",
+      check: fn(f) { rule_insufficient_evidence(f, review) },
+    },
+    {
+      id: "deployment_stalled",
+      title: "Deployment stalled",
+      check: rule_deployment_stalled,
+    },
+  ]
+
   let raw : Array[Finding] = []
   for rule in workload_rule_table {
     match (rule.check)(facts) {
