@@ -713,7 +713,7 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
   } else if failed.length() > 0 {
     "观察到控制器的 FailedCreate 记录，请结合消息查找失败原因。"
   } else {
-    "未观察到 FailedCreate 事件;请检查控制器状态、RBAC 或准入 Webhook。"
+    "未观察到可核实的 FailedCreate 事件;请检查控制器状态、RBAC 或准入 Webhook。"
   }
   let refs : Array[Evidence] = [
     evidence_ref(
@@ -854,9 +854,15 @@ fn rule_deployment_stalled(facts : WorkloadFacts) -> Finding? {
 fn rule_insufficient_evidence(
   facts : WorkloadFacts,
   review : PodsQuotaReview,
+  event_gaps : Array[Evidence],
 ) -> Finding? {
   let reasons = facts.pod_count_gaps + review.reasons
-  let refs = review.refs.copy()
+  let refs = review.refs + event_gaps
+  if !event_gaps.is_empty() {
+    reasons.push(
+      "\{event_gaps.length()} 条同名 FailedCreate 的 involvedObject.uid 或当前对象 UID 无法核实，已排除这些事件",
+    )
+  }
   for
     (name, status) in [
       ("replicasets", facts.replicasets_status),
@@ -933,10 +939,12 @@ pub fn run_snapshot_workload(
   quotas : Array[Json],
   namespace_minimum~ : Int32 = 0,
   namespace_gaps~ : Array[Evidence] = [],
+  event_gaps~ : Array[Evidence] = [],
 ) -> Array[Finding] {
   run_workload(
     facts,
     review_pods_quotas(facts, Some(quotas), namespace_minimum~, namespace_gaps~),
+    event_gaps~,
   )
 }
 
@@ -945,6 +953,7 @@ pub fn run_snapshot_workload(
 fn run_workload(
   facts : WorkloadFacts,
   review : PodsQuotaReview,
+  event_gaps~ : Array[Evidence] = [],
 ) -> Array[Finding] {
   let workload_rule_table : Array[WorkloadRule] = [
     {
@@ -975,7 +984,7 @@ fn run_workload(
     {
       id: "insufficient_evidence",
       title: "Insufficient evidence",
-      check: fn(f) { rule_insufficient_evidence(f, review) },
+      check: fn(f) { rule_insufficient_evidence(f, review, event_gaps) },
     },
     {
       id: "deployment_stalled",

@@ -1,7 +1,7 @@
 ///|
 /// Offline snapshot: Deployment -> ReplicaSet -> zero Pods, with a saturated
 /// quota and a FailedCreate event. No cluster, no kubemoon, no LLM.
-const WORKLOAD_SNAPSHOT = "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"generation\":1,\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0}},\"replicasets\":[{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"controller\":true,\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}],\"pods\":[],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\",\"type\":\"Warning\",\"count\":3,\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"payments-api-7d9f6b\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\",\"namespace\":\"prod\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"10\"}}}],\"notes\":[\"fixture\"]}"
+const WORKLOAD_SNAPSHOT = "{\"ns\":\"prod\",\"target_kind\":\"Deployment\",\"target_name\":\"payments-api\",\"deployment\":{\"metadata\":{\"generation\":1,\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0}},\"replicasets\":[{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"controller\":true,\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}],\"pods\":[],\"events\":[{\"reason\":\"FailedCreate\",\"message\":\"exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\",\"type\":\"Warning\",\"count\":3,\"involvedObject\":{\"kind\":\"ReplicaSet\",\"name\":\"payments-api-7d9f6b\",\"uid\":\"rs-1\"}}],\"quotas\":[{\"metadata\":{\"name\":\"compute\",\"namespace\":\"prod\"},\"status\":{\"hard\":{\"pods\":\"10\"},\"used\":{\"pods\":\"10\"}}}],\"notes\":[\"fixture\"]}"
 
 ///|
 const POD_SNAPSHOT = "{\"ns\":\"prod\",\"target_kind\":\"Pod\",\"target_name\":\"api-0\",\"pod\":{\"metadata\":{\"name\":\"api-0\",\"namespace\":\"prod\"},\"spec\":{\"containers\":[{\"resources\":{\"limits\":{\"memory\":\"256Mi\"}}}]},\"status\":{\"phase\":\"Running\",\"containerStatuses\":[{\"restartCount\":4,\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}},\"lastState\":{\"terminated\":{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]}},\"events\":[],\"notes\":[]}"
@@ -130,7 +130,7 @@ test "foreign Pod events are not attributed to the target" {
 }
 
 ///|
-test "Pod event identity rejects mismatches and accepts legacy references" {
+test "Pod event identity requires matching UIDs even in legacy snapshots" {
   let raw =
     #|{
     #|  "ns": "prod", "target_kind": "Pod", "target_name": "api",
@@ -147,7 +147,7 @@ test "Pod event identity rejects mismatches and accepts legacy references" {
   let facts = @core.diagnose(snapshot).pod_facts.unwrap()
   inspect(
     facts.events.map(fn(event) { event.message }).join("|"),
-    content="current Pod|legacy reference",
+    content="current Pod",
   )
 }
 

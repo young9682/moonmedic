@@ -1046,3 +1046,56 @@ test "even a duplicate controller UID cannot break a controller tie" {
   assert_true(@rules.controller_owner(raw) is UncertainController)
   assert_eq(@rules.controller_uid(raw, "ReplicaSet"), None)
 }
+
+///|
+test "event matching requires two valid UIDs and respects both namespaces" {
+  let event = @json.parse(
+    (
+      #|{"metadata":{"namespace":"prod"},"involvedObject":{"kind":"ReplicaSet","name":"api","uid":"r"}}
+    ),
+  )
+  let matches = fn(uid : String?) {
+    @rules.event_matches_object(
+      event,
+      ns="prod",
+      kind="ReplicaSet",
+      name="api",
+      uid?,
+    )
+  }
+  for uid in [None, Some(""), Some(" "), Some("old")] {
+    inspect(matches(uid), content="false")
+  }
+  inspect(matches(Some("r")), content="true")
+  inspect(
+    @rules.event_matches_object(
+      event,
+      ns="other",
+      kind="ReplicaSet",
+      name="api",
+      uid="r",
+    ),
+    content="false",
+  )
+}
+
+///|
+test "Deployment event cannot name-match a missing or malformed UID" {
+  for value in ["null", "1", "\"\"", "\" \"", "\"d \""] {
+    let event = @json.parse(
+      (
+        $|{"involvedObject":{"kind":"Deployment","name":"web","uid":\{value}}}
+      ),
+    )
+    inspect(
+      @rules.event_matches_object(
+        event,
+        ns="prod",
+        kind="Deployment",
+        name="web",
+        uid="d",
+      ),
+      content="false",
+    )
+  }
+}

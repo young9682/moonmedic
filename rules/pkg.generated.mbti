@@ -11,6 +11,8 @@ pub fn controller_owner(@json.Json) -> ControllerOwner
 
 pub fn controller_uid(@json.Json, String) -> String?
 
+pub fn event_identity(@json.Json, ns~ : String, kind~ : String, name~ : String, uid? : String) -> EventIdentity
+
 pub fn event_matches_object(@json.Json, ns~ : String, kind~ : String, name~ : String, uid? : String) -> Bool
 
 pub fn events_from_items(Array[@json.Json]) -> Array[EventFact]
@@ -37,7 +39,7 @@ pub fn run_all(PodFacts) -> Array[Finding]
 
 pub fn run_all_workload(WorkloadFacts) -> Array[Finding]
 
-pub fn run_snapshot_workload(WorkloadFacts, Array[@json.Json], namespace_minimum? : Int32, namespace_gaps? : Array[Evidence]) -> Array[Finding]
+pub fn run_snapshot_workload(WorkloadFacts, Array[@json.Json], namespace_minimum? : Int32, namespace_gaps? : Array[Evidence], event_gaps? : Array[Evidence]) -> Array[Finding]
 
 pub fn valid_uid(String) -> Bool
 
@@ -81,6 +83,12 @@ pub(all) struct EventFact {
 pub fn EventFact::from_json(@json.Json) -> Self?
 pub fn EventFact::is_failed_create(Self) -> Bool
 pub fn EventFact::text(Self) -> String
+
+pub(all) enum EventIdentity {
+  CurrentObject
+  OtherObject
+  UnverifiedUid
+}
 
 pub(all) struct Evidence {
   source : String

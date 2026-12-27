@@ -181,8 +181,10 @@ fn diagnose_workload(
     snapshot.replicasets,
     deployment_uid,
   )
+  let event_gaps : Array[@rules.Evidence] = []
   let scoped_events = events_for_workload(
     snapshot,
+    event_gaps,
     deployment_uid,
     if scoped_by_uid {
       scoped_replicasets
@@ -300,6 +302,7 @@ fn diagnose_workload(
     snapshot.quotas,
     namespace_minimum~,
     namespace_gaps~,
+    event_gaps~,
   )
   let notes = clone_notes(snapshot.notes)
   if scoped_by_uid &&
@@ -623,6 +626,7 @@ fn count_owned_pods(
 /// identity so retained events for a deleted namesake cannot drive diagnosis.
 fn events_for_workload(
   snapshot : @snapshot.ClusterSnapshot,
+  gaps : Array[@rules.Evidence],
   deployment_uid : String?,
   owned : Array[Json],
 ) -> Array[@rules.EventFact] {
@@ -632,21 +636,42 @@ fn events_for_workload(
     if raw is Object(fields) &&
       fields.get("metadata") is Some(Object(meta)) &&
       meta.get("name") is Some(String(name)) {
-      targets[("ReplicaSet", name)] = @rules.object_uid(raw)
+      let key = ("ReplicaSet", name)
+      targets[key] = if targets.contains(key) {
+        None
+      } else {
+        @rules.object_uid(raw)
+      }
     }
   }
   let out : Array[@rules.EventFact] = []
   for raw in snapshot.events {
-    if @rules.EventFact::from_json(raw) is Some(event) &&
-      targets.get((event.kind, event.name)) is Some(uid) &&
-      @rules.event_matches_object(
+    guard @rules.EventFact::from_json(raw) is Some(event) &&
+      targets.get((event.kind, event.name)) is Some(uid) else {
+      continue
+    }
+    match
+      @rules.event_identity(
         raw,
         ns=snapshot.ns,
         kind=event.kind,
         name=event.name,
         uid?,
       ) {
-      out.push(event)
+      CurrentObject => out.push(event)
+      OtherObject => ()
+      UnverifiedUid =>
+        if event.is_failed_create() {
+          gaps.push({
+            source: "events",
+            resource_kind: event.kind,
+            object_name: event.name,
+            field_path: "involvedObject.uid",
+            observed_value: field(field(raw, "involvedObject"), "uid").stringify(),
+            observed_at: event.last_seen,
+            resource_version: None,
+          })
+        }
     }
   }
   out

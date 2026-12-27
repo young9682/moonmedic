@@ -139,8 +139,54 @@ pub fn EventFact::from_json(raw : Json) -> EventFact? {
 }
 
 ///|
-/// Match a core/v1 Event to its involved object. Older snapshots may omit UID
-/// or namespace, but an explicit mismatch rules out that object.
+/// A namesake with another valid UID is unrelated. An incomplete identity
+/// cannot prove a rejection, but should be visible as a gap in the evidence.
+pub(all) enum EventIdentity {
+  CurrentObject
+  OtherObject
+  UnverifiedUid
+}
+
+///|
+pub fn event_identity(
+  raw : Json,
+  ns~ : String,
+  kind~ : String,
+  name~ : String,
+  uid? : String,
+) -> EventIdentity {
+  guard raw is Object(fields) &&
+    fields.get("involvedObject") is Some(Object(involved)) else {
+    return OtherObject
+  }
+  guard json_sf(involved, "kind") == Some(kind) &&
+    json_sf(involved, "name") == Some(name) else {
+    return OtherObject
+  }
+  // Legacy snapshots can omit namespace. Never ignore an explicit conflict.
+  if involved.get("namespace") is Some(value) && value != Json::string(ns) {
+    return OtherObject
+  }
+  if fields.get("metadata") is Some(Object(meta)) &&
+    meta.get("namespace") is Some(value) &&
+    value != Json::string(ns) {
+    return OtherObject
+  }
+  guard uid is Some(current) &&
+    valid_uid(current) &&
+    json_sf(involved, "uid") is Some(recorded) &&
+    valid_uid(recorded) else {
+    return UnverifiedUid
+  }
+  if current == recorded {
+    CurrentObject
+  } else {
+    OtherObject
+  }
+}
+
+///|
+/// Only a verified identity can contribute to Pod or workload diagnosis.
 pub fn event_matches_object(
   raw : Json,
   ns~ : String,
@@ -148,21 +194,7 @@ pub fn event_matches_object(
   name~ : String,
   uid? : String,
 ) -> Bool {
-  guard raw is Object(fields) else { return false }
-  guard fields.get("involvedObject") is Some(Object(involved)) else {
-    return false
-  }
-  guard json_sf(involved, "kind") == Some(kind) &&
-    json_sf(involved, "name") == Some(name) else {
-    return false
-  }
-  let event_ns = json_sf(involved, "namespace").unwrap_or("")
-  guard event_ns.is_empty() || event_ns == ns else { return false }
-  match (uid, json_sf(involved, "uid")) {
-    (Some(current), Some(recorded)) =>
-      current.is_empty() || recorded.is_empty() || current == recorded
-    _ => true
-  }
+  event_identity(raw, ns~, kind~, name~, uid?) is CurrentObject
 }
 
 ///|
