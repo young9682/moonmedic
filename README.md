@@ -2,7 +2,9 @@
 
 > MoonBit 写的 Kubernetes 故障证据引擎 —— 给集群请一位会取证的医生。
 
-**2026 MoonBit 黑客松 · 十一月赛参赛项目** · [申报书](docs/项目申报书.md) · [验收与复现](docs/ACCEPTANCE.md) · [三分钟演示](docs/DEMO.md)
+**2026 MoonBit 黑客松 · 十一月赛参赛项目** · [三分钟演示](docs/DEMO.md)
+
+最新验收材料以 GitHub `main` 分支的[项目申报书](https://github.com/young9682/moonmedic/blob/main/docs/项目申报书.md)和[验收与复现说明](https://github.com/young9682/moonmedic/blob/main/docs/ACCEPTANCE.md)为准。Mooncakes 发布包内的文档可能尚未包含该版本的安装复验结果。
 
 [![ci](https://github.com/young9682/moonmedic/actions/workflows/ci.yml/badge.svg)](https://github.com/young9682/moonmedic/actions/workflows/ci.yml)
 
@@ -168,7 +170,7 @@ moon run cmd/main -- prod payments-api
 moon fmt --check   # 格式
 moon check         # 类型检查
 moon build cmd/main
-moon test          # 62 个测试
+moon test          # 68 个测试
 bash eval/scripts/run-all.sh
 ```
 
