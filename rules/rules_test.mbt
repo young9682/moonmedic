@@ -423,6 +423,36 @@ test "terminating counts need matching evidence per RS and never increase active
 }
 
 ///|
+test "terminal-only observations need independent proof of zero non-terminal Pods" {
+  for
+    status in [
+      "{\"observedGeneration\":1,\"replicas\":0}", "{\"observedGeneration\":1}",
+      "{\"replicas\":0}", "{}",
+    ] {
+    let dep = @json.parse(
+      "{\"metadata\":{\"uid\":\"dep\",\"generation\":1},\"spec\":{\"replicas\":2},\"status\":" +
+      status +
+      "}",
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [],
+      events=[],
+      quotas=[],
+      pod_count=1,
+      non_terminal_pod_count=0,
+      pods_status=@snapshot.Available,
+      events_status=@snapshot.Empty,
+    )
+    inspect(facts.pod_missing, content="false")
+    assert_eq(
+      facts.pod_observation() is Positive(1),
+      status.contains("observedGeneration") && status.contains("replicas"),
+    )
+  }
+}
+
+///|
 test "a retained terminal Pod cannot satisfy the Deployment replica count" {
   let dep = @json.parse(
     (

@@ -450,7 +450,7 @@ fn check_generation(
     // Apply the same prerequisite even when the RS total was also lost.
     _ if require_current =>
       gaps.push(
-        "\{kind}/\{name} 代次不完整，确认零 Pod 需要 metadata.generation 和 status.observedGeneration",
+        "\{kind}/\{name} 代次不完整，确认非终态 Pod 数为零需要 metadata.generation 和 status.observedGeneration",
       )
     _ => ()
   }
@@ -519,7 +519,10 @@ pub fn WorkloadFacts::from_deployment(
   let mut deployment_terminating = 0
   // Without per-RS observations a caller can still supply the non-terminal
   // count. Do not infer readiness from a total.
+  // Terminal objects establish presence, not a zero non-terminal total.
+  // Require the same corroboration for both uses of an observed empty set.
   let non_terminal = non_terminal_pod_count.unwrap_or(pod_count)
+  let needs_zero_proof = non_terminal == 0
   let mut active = non_terminal
   let mut observed_ready = 0
   let mut unknown_ready = non_terminal
@@ -551,7 +554,7 @@ pub fn WorkloadFacts::from_deployment(
       name,
       counters,
       gaps,
-      desired > 0 && pod_count == 0,
+      desired > 0 && needs_zero_proof,
     )
     ready = counts.get("status.readyReplicas").unwrap_or(0)
     available = counts.get("status.availableReplicas").unwrap_or(0)
@@ -618,7 +621,7 @@ pub fn WorkloadFacts::from_deployment(
         rs_name,
         counters,
         gaps,
-        desired > 0 && pod_count == 0,
+        desired > 0 && needs_zero_proof,
       )
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
@@ -675,7 +678,7 @@ pub fn WorkloadFacts::from_deployment(
     )
     // Explicit Deployment totals still require complete lists and no conflicts.
     if desired > 0 &&
-      pod_count == 0 &&
+      needs_zero_proof &&
       !deployment_total_zero &&
       reported == 0 &&
       rs_reported == 0L {
