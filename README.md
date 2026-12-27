@@ -100,12 +100,12 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 
 ## 安装与离线复现
 
-安装 [MoonBit 工具链](https://www.moonbitlang.com/download/) 后，在仓库根目录用 Bash 执行以下命令。首次安装需要联网下载发布包，快照回放无需集群和模型端点。
+安装 [MoonBit 工具链](https://www.moonbitlang.com/download/)，要求 **`moonc` ≥ `1.0.0-rc3`**。用 `moon version --all` 查看编译器和 CLI 各自的版本。在仓库根目录用 Bash 执行以下命令。首次安装需要联网下载发布包，快照回放无需集群和模型端点。
 
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.16 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.17 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -170,15 +170,18 @@ moon run cmd/main -- prod payments-api
 
 ## 测试与 CI
 
+复现 CI 需 Python 3 和 Bash。Windows 可使用 Git Bash。
+
 ```bash
+python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
-moon check         # 类型检查
+moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
 moon test          # 73 个测试
 bash eval/scripts/run-all.sh
 ```
 
-CI 在 main 推送和 PR 上运行以上检查，并检查 `core`、`rules`、`snapshot` 的依赖边界。
+PR 和 `main` 推送在 Ubuntu、Windows 上执行同一套原生检查、构建、单测和 CLI 回归，并检查 `core`、`rules`、`snapshot` 的依赖边界。Linux 额外用 kind 验证真实权限拒绝与滚动发布。手动触发 CI 时，两个平台都在空目录从 Mooncakes 安装指定版本，再以安装版执行 CLI 验证。
 
 ## 评测
 

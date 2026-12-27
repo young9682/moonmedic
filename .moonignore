@@ -1,0 +1,2 @@
+# Historical CI bundles are linked from GitHub. Keep the runnable fixtures.
+/eval/results/*.zip
