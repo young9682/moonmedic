@@ -2,27 +2,33 @@
 
 仓库提供 Pod 与 Deployment 的只读诊断。Deployment 路径覆盖零 Pod、部分副本、准入拒绝、证据不足和受配额限制的滚动发布。MoonBit 核心生成 Markdown 与 JSON 所需的诊断结果。[申报书](项目申报书.md) · [三分钟演示](DEMO.md)
 
-## 0.1.18 重提验收说明
+## 0.1.19 重提验收说明
 
-上次验收发现，采集缺失或截断时，仍有就绪副本的 Deployment 可能被误报为零实例。0.1.18 沿 Deployment → ReplicaSet（RS）→ Pod 核对 UID，区分确认零、确认非零和总数未知。总数未知时只保留可验证的观察下限，并在 `findings` 中给出 `insufficient_evidence`，暂停零 Pod 判断、精确配额缺口和依赖该计数的路径推演。
+**快速核验**。按 [README 安装步骤](../README.md#安装与离线复现) 运行 E01，确认同时出现 `workload_no_pods` 和 `quota_exceeded`。再用同一版本核对下方[原始证据](#原始证据)中的两组反例。两组均来自派生快照和受控 API，真实集群的零实例、403 和发布恢复另列。
+
+上次验收发现，采集缺失或截断时，仍有就绪副本的 Deployment 可能被误报为零实例。0.1.19 沿 Deployment → ReplicaSet（RS）→ Pod 核对 UID，区分确认零、确认非零和总数未知。总数未知时只保留可验证的观察下限，并在 `findings` 中给出 `insufficient_evidence`，暂停零 Pod 判断、精确配额缺口和依赖该计数的路径推演。
 
 - **先核实诊断目标**。请求目标与 Deployment 名称或显式命名空间不符，或 RS 指向不同 UID 且归属名称与目标相同或缺失、无效时，无法确定目标身份。保留冲突字段，返回 `phase=Unknown` 和唯一的 `insufficient_evidence`，退出码为 `1`。不归因配额、事件或发布路径。名称和 UID 均不同的外来工作负载仍按归属排除。兼容旧快照中未提供对象命名空间的情况。
+- **先核对目标数**。快照和 API 都要求部署的 `spec.replicas` 为显式非负整数。漏采或无效时保留可核实的拒绝，报告证据不足，不套用创建时的默认值 1。显式 0 表示主动缩容。
 - **核对状态代次**。观察到的归属非终态 Pod 数少于目标时，Deployment 和每个归属 ReplicaSet（RS）都必须提供有效的 `metadata.generation` 与 `status.observedGeneration`，并且同一对象的两个值相等。只缺一项、两项全缺或两者不一致，均报告 `insufficient_evidence`，即使控制器显式报告零副本。不同对象的代次可以不同。
 - **零实例的佐证**。目标大于零、RS 和 Pod 列表完整可用、归属链可信、没有归属 Pod 且无观测冲突时，优先采用 Deployment 明确报告的 `status.replicas=0`。缺少该总数时，仅在首次发布且有充分佐证时判零。归属 RS 必须恰好一个，期望数与目标相等、`status.replicas=0`，Deployment 和 RS 的 `deployment.kubernetes.io/revision` 注解均为 `"1"`，两者的 `metadata.generation` 和 `status.observedGeneration` 均为 1。报告的 `evidence_refs` 列出这六个字段。
 - **部分副本的佐证**。非终态 Pod 数大于零但少于目标时，要求 Deployment 和每个归属 RS 提供当前的 `status.replicas`。按 UID 核对各 RS 的活动副本，再核对合计和 Deployment 总数。缺失或不一致时，只给出观察下限，暂停精确配额建议和路径推演。
 - **正在终止的副本**。分别核对 Deployment 和每个归属 RS 的 `status.terminatingReplicas`，两级不相加。带有删除时间戳且阶段为 Running 或 Pending 的归属 Pod 计入正在终止的数量和配额占用，不计入活动副本。报告值超过观察值时，即使活动副本总数为零也提示证据不足。其他 RS 的 Pod、Failed 或 Succeeded 对象不能补足缺口。此字段缺省时不推断终止数量。
+- **核对配额**。同名无作用域配额的 `status.used.pods` 不得小于已观察到的归属非终态 Pod 数，`status.hard.pods` 须与 `spec.hard.pods` 一致。冲突时保留已核实的 Pod 数和拒绝记录，暂停该配额的精确建议。带作用域的配额无法直接套用全部归属 Pod 数。
 - **计数与拒绝分开判断**。就绪、可用、新版和标签匹配的副本数只能提供下限。即使这些数都是零，也无法确认总数。创建失败事件和 RS 的 `ReplicaFailure=True / FailedCreate` 条件可用于解释拒绝原因。R01–R04 仍保留相应的创建失败诊断，缺少总数时同时报告证据不足。
 - **归属校验**。Pod 引用的 RS 不在列表中，不能证明该 Pod 的归属。即使标签相符，也不能把它计入目标副本。若能按 UID 追溯到其他 Deployment，则排除该 Pod。空白 UID、重复 RS 或 Pod UID、列表不可用或截断都会触发降级。
 - **对象与配额**。归属对象总数用于判断零 Pod。估算 `pods` 配额缺口时只计入阶段明确为 `Running` 或 `Pending` 的 Pod。归属 Pod 的 `status.phase` 省略、无效或为 `Unknown` 时，保留已观察到的对象下限和可核实的拒绝，暂停精确估算与路径推演。已结束的 `Failed` 或 `Succeeded` 对象能证明曾观察到 Pod，不能证明当前非终态数量为零。仅剩终态对象时，估算配额仍需前述两级代次与零计数佐证。正在删除的非终态 Pod 按仍占用配额处理，活动副本校验将其排除。
 - **活动与就绪副本**。分别核对 Deployment 和每个 RS。同一控制器的副本计数可能重叠，取最大值作为下限。每个 RS 单独按 UID 核对，其他 RS 多出的 Pod 不能填补缺口。显式 `Ready=False` 或 `Ready=Unknown` 不计入就绪。旧快照缺少 Ready 条件时，只将这类活动 Pod 纳入可能就绪数的上限。
 - **冲突降级**。控制器的就绪或可用副本数超过上述上限，或 `Available=True` 所需最低可用数超过该上限时，提示重新采集。允许全部副本不可用时，单凭该条件无法排除零 Pod。
 
-0.1.18 使用 `moonc v1.0.0-rc3+59b6157b9` 发布。Ubuntu 和 Windows 的 CI 分别运行 `moon version --all` 和 [编译器版本检查](../eval/scripts/check-moonc.py)，低于 `1.0.0-rc3` 或无法识别的版本会中止检查。两个平台均通过 `moon check --deny-warn`、原生构建和 75 项单测。
+0.1.19 使用 `moonc v1.0.0-rc3+59b6157b9` 发布。Ubuntu 和 Windows 的 CI 分别运行 `moon version --all` 和 [编译器版本检查](../eval/scripts/check-moonc.py)，低于 `1.0.0-rc3` 或无法识别的版本会中止检查。两个平台均通过 `moon check --deny-warn`、原生构建和 77 项单测。
 
-两台全新 runner 各自在空目录从 Mooncakes 安装 0.1.18。每个平台都用安装版通过 15 个场景、865 项证据检查及滚动发布输入测试。Linux 另用同一安装版在 Kubernetes v1.33.1 kind 集群验证真实零 Pod、权限拒绝和发布恢复。将两个平台与独立安装的本地 Windows 结果对照，413 组离线快照和 388 组受控 API 响应各附 JSON 和 Markdown 诊断，加上 1 份 CLI 错误记录，共 2,404 份文件。JSON 内容和统一换行后的 Markdown 一致。
+两台全新 runner 各自在空目录从 Mooncakes 安装 0.1.19。每个平台都用安装版通过 15 个场景、977 项证据检查及滚动发布输入测试。Linux 另用同一安装版在 Kubernetes v1.33.1 kind 集群验证真实零 Pod、权限拒绝和发布恢复。将两个平台与独立安装的本地 Windows 结果对照，469 组离线快照和 444 组受控 API 响应各附 JSON 和 Markdown 诊断，加上 1 份 CLI 错误记录，共 2,740 份文件。JSON 内容和统一换行后的 Markdown 一致。
 
 | 场景 | 安装包实测结果 |
 |---|---|
+| 快照和受控 API · 目标数漏采 | 目标 3、`maxUnavailable=1`、`Available=True`，控制器总数却为 0。最低应有 2 个可用副本，诊断提示冲突。仅删除目标数后仍为 `insufficient_evidence`，不判零。配额拒绝、部分副本、滚动发布和截断对照也未恢复精确结论。 |
+| 快照和受控 API · 配额用量冲突 | 目标 3，有两个 Ready Pod。当前用量与上限为 2/2 时建议 `hard ≥3`。改成 1/1、仅修改配置上限或同时制造两种冲突时，保留 `quota_exceeded`，增加 `insufficient_evidence`，不再给出上限。10 种配额输入分别搭配目标完整、目标漏采和 Pod 列表截断。 |
 | 快照和受控 API · 目标身份 | E04 派生输入保留两个模拟 Ready Pod。请求 good-api 却返回 broken-api、命名空间冲突、同名不同 UID（包括新旧 RS 共存、仅见新 RS 及截断）均拒绝归因。目标和归属一致时可区分外来 Pod，仍能确认 broken-api 零实例。 |
 | 快照和受控 API · 归属名称缺失 | E04 的两个模拟 Ready Pod 保持不变，异 UID 的 RS 归属名缺失、空白、null、数字或同时缺少名称和类型时，均只返回 `insufficient_evidence`，退出 1。新旧 RS 共存、仅见异 UID 的 RS 和叠加列表截断都未报零。 |
 | 快照和受控 API · 部分活动副本漏采 | E02 派生输入目标 3、配额 2/2。两级计数和两个 Ready Pod 一致时建议 `hard ≥3`。漏采一个 Pod，或再删除两级总数、已观察代次，保留 `quota_exceeded` 和 `insufficient_evidence`，不报零，也不建议 `hard ≥4`。 |
@@ -55,17 +61,19 @@
 | 受控 API | Deployment GET 返回 401、403、404、503 或连接中断时，显式诊断和同名回退均输出 `insufficient_evidence` 及 GET 错误，退出码为 `1`。 |
 | 身份与配额 | Pod UID 缺失、无效或重复时提示无法可靠去重。配额估算只计非终态 Pod，加入 Failed 或 Succeeded Pod 的两个对照均给出 `hard ≥2`。 |
 
-[Mooncakes 0.1.18](https://mooncakes.io/docs/young9682/moonmedic@0.1.18) · [发布提交 CI](https://github.com/young9682/moonmedic/actions/runs/52083257593) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/52083343114)
+[Mooncakes 0.1.19](https://mooncakes.io/docs/young9682/moonmedic@0.1.19) · [发布提交 CI](https://github.com/young9682/moonmedic/actions/runs/52090189468) · [安装复验 CI](https://github.com/young9682/moonmedic/actions/runs/52090250005)
 
-**无需登录即可下载原始证据**。下面三个 ZIP 均保留安装复验工作流的原始字节。
+## 原始证据
+
+三份 ZIP 均可匿名下载，保留安装复验工作流的原始字节。
 
 | 证据 | SHA-256 |
 |---|---|
-| [Linux 安装、诊断和真实 RBAC](https://raw.githubusercontent.com/young9682/moonmedic/dd534cb9f8aac4e9365d72ede65a21302d02e730/eval/results/mooncakes-0.1.18-pod-evidence.zip) | `bf863d278174f2f17cc752618ff58e2fffb486387f1d2ea62ee7756917e80625` |
-| [Windows 安装和诊断](https://raw.githubusercontent.com/young9682/moonmedic/dd534cb9f8aac4e9365d72ede65a21302d02e730/eval/results/mooncakes-0.1.18-windows-evidence.zip) | `51bc400746c4492c3f2d5b29b03bbc65cd3ebfe8a4678773a0c6c8b8e4e1539f` |
-| [kind 滚动发布和恢复](https://raw.githubusercontent.com/young9682/moonmedic/dd534cb9f8aac4e9365d72ede65a21302d02e730/eval/results/mooncakes-0.1.18-rollout-evidence.zip) | `e8ebcb8e22c7dc9ffb1ae02894d84adc0a6e54099b819e994a982775cf4df489` |
+| [Linux 安装、诊断和真实 RBAC](https://raw.githubusercontent.com/young9682/moonmedic/508156ee8407da1f9fdaf441291b76f8b95dca6f/eval/results/mooncakes-0.1.19-pod-evidence.zip) | `e6ad934fb06c6efb7dcc6a0a270a804505c9665f907298561b14e5ae3baa17fb` |
+| [Windows 安装和诊断](https://raw.githubusercontent.com/young9682/moonmedic/508156ee8407da1f9fdaf441291b76f8b95dca6f/eval/results/mooncakes-0.1.19-windows-evidence.zip) | `35963bd5be2cc063bfe69a699c5a466b1fad4003a6831ac1355bea66b3b61f3b` |
+| [kind 滚动发布和恢复](https://raw.githubusercontent.com/young9682/moonmedic/508156ee8407da1f9fdaf441291b76f8b95dca6f/eval/results/mooncakes-0.1.19-rollout-evidence.zip) | `409b15829820f6f9d4abb94325a3df849227b8f119e5da2a50464fcb4f637c02` |
 
-**删除证据的回归检查**。对代次一致、Deployment 过期、RS 过期、两级过期、首次发布、显式零计数下的配额拒绝及列表截断共 7 组输入，枚举四个代次字段的 16 种删除组合。每个入口运行 112 组，比较 224 对只差一个字段的实际输出。两种入口合计比较 448 对代次输入。另对只剩 Failed 或 Succeeded Pod 的 E02 输入分别枚举四项正计数的删除组合，两种入口合计比较 128 对。部分活动副本场景再比较 136 对，包含保留和漏采一个 Pod 时的计数、代次删除，以及删除已过期的 observedGeneration。共 712 次单字段比较均未出现新增零实例结论或恢复精确配额建议。[组合与文件名说明](../eval/README.md)
+**删除证据的回归检查**。对代次一致、Deployment 过期、RS 过期、两级过期、首次发布、显式零计数下的配额拒绝及列表截断共 7 组输入，枚举四个代次字段的 16 种删除组合。每个入口运行 112 组，比较 224 对只差一个字段的实际输出。两种入口合计比较 448 对代次输入。另对只剩 Failed 或 Succeeded Pod 的 E02 输入分别枚举四项正计数的删除组合，两种入口合计比较 128 对。部分活动副本场景再比较 136 对，包含保留和漏采一个 Pod 时的计数、代次删除，以及删除已过期的 observedGeneration。再对 5 个场景分别保留完整列表或模拟截断，在两个入口比较 20 对目标数删除输入。共 732 次单字段比较均未出现新增零实例结论或恢复精确配额建议。[组合与文件名说明](../eval/README.md)
 
 ## 从全新检出验证
 
@@ -78,7 +86,7 @@ moon update
 moon fmt --check
 moon check --deny-warn
 moon build cmd/main
-moon test                                       # 75/75
+moon test                                       # 77/77
 bash eval/scripts/run-all.sh                     # pass=15 fail=0
 python -X utf8 eval/scripts/check-pod-evidence.py # 离线快照和本地 API 检查
 python -X utf8 eval/scripts/check-rollout-inputs.py
@@ -86,7 +94,7 @@ python -X utf8 eval/scripts/check-rollout-inputs.py
 
 **判断边界**。旧快照缺少代次时可能无法确认真实零实例。请在控制器状态稳定后重新采集。删除检查覆盖上述代次与副本计数组合。身份冲突和组合漏采使用派生快照及本地受控 API，真实 kind 集群验证零 Pod、权限拒绝和发布恢复。代次一致无法证明所有对象同一时刻采集，采集端若同时漏掉对象并提供彼此吻合的旧数据，单次快照仍可能无法发现。列表权限受限时请检查 `findings`，Deployment GET 失败还会返回退出码 `1`。
 
-MoonBit 库调用方可通过 `WorkloadFacts::pod_observation()` 区分 `Zero`、`Positive(n)` 与 `Unknown(n)`。最后一种只说明观察到至少 n 个归属 Pod。
+MoonBit 库调用方可通过 `WorkloadFacts::pod_observation()` 区分 `Zero`、`Positive(n)` 与 `Unknown(n)`。最后一种只说明观察到至少 n 个归属 Pod。CLI 和快照诊断使用 `run_snapshot_workload` 核对配额原始配置。只传规范化事实的 `run_all_workload` 假设配额无作用域，可核对用量下限，无法对照原始配置。
 
 ## 验收项目
 
@@ -104,7 +112,9 @@ MoonBit 库调用方可通过 `WorkloadFacts::pod_observation()` 区分 `Zero`�
 
 手动触发 GitHub Actions 的 `ci` 工作流，在全新目录安装 `moon.mod` 指定的 Mooncakes 版本。15 项场景回放、证据检查、滚动策略检查及 kind 集群实验均使用安装版 CLI。格式、零警告检查、原生构建和单测使用同一提交的源码。
 
-Linux 和 Windows 诊断 ZIP 内的 `registry-install.txt` 记录工具链、安装版本、复验提交和二进制 SHA-256。`offline-checks.txt` 列出 865 项结果。Linux 诊断 ZIP 的根目录另保留集群对象、原始 403 响应和 Deployment GET 403 的退出码。
+Linux 和 Windows 诊断 ZIP 内的 `registry-install.txt` 记录工具链、安装版本、复验提交和二进制 SHA-256。`offline-checks.txt` 列出 977 项结果。Linux 诊断 ZIP 的根目录另保留集群对象、原始 403 响应和 Deployment GET 403 的退出码。
+
+在 `offline/` 中对比 `offline-target-floor-full` 和 `offline-target-floor-full-missing`，后者只少了目标数。对比 `offline-usage-valid-full`、`offline-usage-low-full`、`offline-usage-drift-full` 和 `offline-usage-both-full`，分别核对正常、用量过低、上限不同步、两者同时冲突。每组保留输入、JSON 和 Markdown。将前缀换成 `api-` 可查看 `controlled-api/` 中的对应结果。
 
 先核对 `snapshot-errors.json` 中的五种错误及退出码。对比 `offline-identity-foreign`、`offline-identity-name`、`offline-identity-recreated`，再看 `offline-terminal-failed-e02-lost-counts-0000` 和 `1111`。后两组分别保留和删除四项正计数，均不应出现精确上限。将前缀换成 `api-` 可核对同输入的 HTTP 结果。
 
@@ -114,14 +124,14 @@ Linux 和 Windows 诊断 ZIP 内的 `registry-install.txt` 记录工具链、安
 
 比较 `offline-deleting-present-both` 与 `offline-deleting-lost-both`，核对正在删除的 Pod 漏采前后的配额建议。比较 `offline-reject-0-11` 与 `offline-reject-1-11`，核对首次发布中拒绝相同但总数证据不同的结果。
 
-- `offline/` 保存 413 组快照及 JSON、Markdown 输出。对照 `offline-terminal-failed-e02-complete`、`offline-terminal-failed-e02-lost`、`offline-terminal-failed-e02-truncated`，分别检查完整、漏采和截断。将 `failed` 改为 `succeeded` 可查另一组终态对照。
-- `controlled-api/` 保存 388 组本地 API 响应及双格式输出。将上述文件名前缀 `offline-` 换为 `api-` 即可对照。另看 `api-remaining-pods` 和 `api-remaining-replicasets`。
+- `offline/` 保存 469 组快照及 JSON、Markdown 输出。对照 `offline-terminal-failed-e02-complete`、`offline-terminal-failed-e02-lost`、`offline-terminal-failed-e02-truncated`，分别检查完整、漏采和截断。将 `failed` 改为 `succeeded` 可查另一组终态对照。
+- `controlled-api/` 保存 444 组本地 API 响应及双格式输出。将上述文件名前缀 `offline-` 换为 `api-` 即可对照。另看 `api-remaining-pods` 和 `api-remaining-replicasets`。
 
-[0.1.18 发布源码与复验脚本](https://github.com/young9682/moonmedic/commit/f8ae8cf8ea2b51bc96215faf7c7a4e5e94e9a67e) · [组合回归](../eval/scripts/check-pod-evidence.py) · [集群复验](../eval/scripts/pod-evidence-kind.sh)
+[0.1.19 发布源码与复验脚本](https://github.com/young9682/moonmedic/commit/d32d6b7b2351fa5c0374473f10749ae0bfb400a7) · [组合回归](../eval/scripts/check-pod-evidence.py) · [集群复验](../eval/scripts/pod-evidence-kind.sh)
 
 列表续页与 1,000 条上限由本地受控 API 响应验证。短页和空页只要有续页标记就属于截断，刚好 1,000 条且没有续页标记的完整响应可正常计数。部署与列表分次读取，计数矛盾时输出观测差异并提示重新采集。
 
-GitHub Actions 在 Kubernetes v1.33.1 kind 集群中复现满额受阻。两个配额上限均为 4 时，只把第一份提高到 5，服务端仍拒绝创建。两份上限都为 5 后，观测到新版 3/3、旧版退出。另一项单副本试验把两个上限保持在 5，只将 `maxUnavailable` 调到 1，观测到新版 1/1、旧版退出。[kind 脚本](../eval/scripts/rollout-kind.sh) · [安装版实测](https://github.com/young9682/moonmedic/actions/runs/52083343114)。
+GitHub Actions 在 Kubernetes v1.33.1 kind 集群中复现满额受阻。两个配额上限均为 4 时，只把第一份提高到 5，服务端仍拒绝创建。两份上限都为 5 后，观测到新版 3/3、旧版退出。另一项单副本试验把两个上限保持在 5，只将 `maxUnavailable` 调到 1，观测到新版 1/1、旧版退出。[kind 脚本](../eval/scripts/rollout-kind.sh) · [安装版实测](https://github.com/young9682/moonmedic/actions/runs/52090250005)。
 
 三副本、固定 4/4 的先退旧方案是演示中的模型回放。此前的三副本现场试验在 540 秒观察结束时为新版 2/3、旧版为 0。上面的 1/1 对应另一项单副本试验。[三副本观测记录](../eval/results/rollout-kind-v1.33.1.json)
 
