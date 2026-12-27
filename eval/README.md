@@ -57,7 +57,7 @@ bash eval/scripts/run-all.sh     # 离线回放 + 断言(不需要集群)
 
 ## 指标口径
 
-单测 56 项，离线 CLI 回放 15 项。除表中十项外，rollout A–E 使用无拒绝消息的配对快照，每次只变更一项。A 满额受阻，B 增加 surge 仍受阻，C 允许先退旧后可行，D 增加一个 Pod 名额后可行，E 依赖外部终止 Pod 释放名额。可行案例按顺序断言完整动作序列。另有 148 组健康起始状态的可达性校验。运行 `python eval/scripts/check-rollout-inputs.py` 可验证输入边界、百分比策略、历史 RS 和重叠配额。
+单测 87 项，离线 CLI 回放 15 项。除表中十项外，rollout A–E 使用无拒绝消息的配对快照，每次只变更一项。A 满额受阻，B 增加 surge 仍受阻，C 允许先退旧后可行，D 增加一个 Pod 名额后可行，E 依赖外部终止 Pod 释放名额。可行案例按顺序断言完整动作序列。另有 148 组健康起始状态的可达性校验。运行 `python eval/scripts/check-rollout-inputs.py` 可验证输入边界、百分比策略、历史 RS 和重叠配额。
 
 滚动模型要求唯一匹配当前模板的 RS、最多一个尚未清空的旧 RS，以及健康的旧版活动副本。其他历史 RS 必须满足期望副本为 0、状态计数为 0、无归属的非终态 Pod，输出会列出这些 RS 的证据。仍在终止的旧 Pod 会占用名额，多个旧 RS 尚未清空或证据不足时报告未判定。模型假定其他常驻用量固定、新 Pod 可用、缩容后名额最终释放。搜索达到 10,000 个状态时报告未判定。
 
@@ -89,6 +89,21 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 - `occupancy-{job,owned,zero}-{00,01,10,11}` 分别保留两字段、删除命名空间、删除阶段、同时删除。任何一次删除都不能恢复精确建议。另测空白、空值、未知阶段、整个状态缺失、截断、终态和明确外部占用。
 - `occupancy-rs-*` 删除目标 RS 命名空间，`occupancy-both-*` 再删除 Deployment 命名空间。两组均不能判零或估算上限。
 - `identity-zero-replicaset-namespace` 将 E04 的目标 RS 移到其他命名空间。另用两个 Ready Pod 的输入分别移动归属 RS 或 Pod。三例都只报证据不足并以 1 退出。
+
+## 发布恢复与历史拒绝
+
+`check-pod-evidence.py` 直接读取[上版 kind 原始归档](results/mooncakes-0.1.23-rollout-evidence.zip)。两组 `recovery-3` 和 `recovery-1` 分别来自提额后 3/3、保持配额后 1/1 的实测。离线和受控 API 入口都检查 JSON 和 Markdown，各有 12 个场景。
+
+| 后缀 | 输入与检查 |
+|---|---|
+| `blocked` | 原始受阻输入。旧副本保持可用，但未完成替换，保留配额根因。 |
+| `done` | 原始恢复输入。保留 `historical_failed_create` 及事件引用，排除当前配额根因和创建失败。配额 5/5 时保留容量提示。 |
+| `clean` | 只删除历史 FailedCreate，恢复结论不变，不再显示历史记录。 |
+| `plan` | 只提高受阻输入的配额上限，存在可行路径，尚无完成证据。 |
+| `unknown` | 删除 Deployment 的 updatedReplicas，不能确认历史归类。 |
+| `conflict` | 新版 RS 仍有明确的创建失败条件，保留当前拒绝诊断。 |
+
+CI 还会在新建的 kind 集群重复受阻和恢复，分别保存 `final-diagnosis.json` 与 `fixed-quota-final-diagnosis.json`。恢复时检查历史事件、容量提示与当前故障层级，不能只看 `rollout_reachable`。
 
 ## 事件身份与状态删除回归
 

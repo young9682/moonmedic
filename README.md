@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.23 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.24 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -173,6 +173,12 @@ moon run cmd/main -- prod payments-api
 
 例如，同名 RS 重建后，当前 RS 只报告普通校验失败，旧 RS 曾被配额拒绝。若旧事件的 `involvedObject.uid` 丢失，即使配额仍为 10/10，工具也只把配额标为满载，保留可核实的创建失败，提示 `insufficient_evidence`，不会据此建议 `hard ≥11`。当前 RS 自身的 `ReplicaFailure=True / FailedCreate` 条件可以独立佐证拒绝。已核实的零实例结论不依赖该事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
 
+### 发布恢复后，怎样看待旧的拒绝记录
+
+控制器可能保留此前的 `FailedCreate` 事件。工具核对 Deployment 和各归属 RS 的代次、模板、副本计数、Pod 就绪情况与控制器条件。确认新版已全部可用且旧版清空后，历史拒绝列入 `historical_failed_create`（JSON 层级 `related`），保留原文和可用时间戳。若此时配额仍为 5/5，会保留 `quota_at_capacity` 提醒。
+
+旧副本也能让可用数达到 3/3。仅凭可用总数、事件年龄或搜索到可行路径，无法确认已经恢复。缺失关键字段或控制器仍报告失败时，不将拒绝降为历史记录。[两组真实恢复快照与对照](eval/README.md#发布恢复与历史拒绝)
+
 ### 副本和配额的判定边界
 
 归属链也要核对命名空间。指向目标 Deployment 的 ReplicaSet 或指向目标 RS 的 Pod 明确来自其他命名空间时，CLI 仅报 `insufficient_evidence`，退出码为 `1`。归属 RS 的命名空间缺失时暂停判零、配额估算和滚动路径推演，即使 Deployment 同时省略该字段。
@@ -213,7 +219,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 85 个测试
+moon test          # 87 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
