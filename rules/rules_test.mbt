@@ -835,3 +835,32 @@ test "partial totals need current counters from both controller levels" {
     }
   }
 }
+
+///|
+test "unknown desired replicas are distinct from explicit zero and positive targets" {
+  for
+    (spec, expected) in [
+      ("", None),
+      ("\"spec\":{},", None),
+      ("\"spec\":{\"replicas\":null},", None),
+      ("\"spec\":{\"replicas\":3},", Some(3)),
+      ("\"spec\":{\"replicas\":0},", Some(0)),
+    ] {
+    let dep = @json.parse(
+      (
+        $|{"metadata":{"uid":"dep","generation":1},\{spec}"status":{"replicas":0,"observedGeneration":1}}
+      ),
+    )
+    let facts = @rules.WorkloadFacts::from_deployment(
+      dep,
+      [],
+      events=[],
+      quotas=[],
+      pod_count=0,
+      pods_status=@snapshot.Empty,
+      events_status=@snapshot.Empty,
+    )
+    assert_eq(facts.pod_observation() is Unknown(0), expected is None)
+    assert_eq(facts.pod_missing, expected == Some(3))
+  }
+}

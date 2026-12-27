@@ -544,8 +544,14 @@ pub fn WorkloadFacts::from_deployment(
       name = json_sf(meta, "name").unwrap_or("")
     }
     let counts = read_replica_counts(fields, "Deployment", name, counters, gaps)
-    if fields.get("spec") is Some(Object(_)) {
-      desired = counts.get("spec.replicas").unwrap_or(1)
+    // API creation defaults cannot establish what a partial read omitted.
+    // Keep explicit scale-to-zero distinct from an unknown target.
+    match counts.get("spec.replicas") {
+      Some(value) => desired = value
+      None =>
+        gaps.push(
+          "Deployment spec.replicas 缺失或无效，无法确认目标副本数",
+        )
     }
     check_generation(
       fields,
