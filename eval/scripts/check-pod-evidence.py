@@ -836,6 +836,11 @@ def identity_cases():
     foreign = next(rs for rs in base["replicasets"] if rs["status"]["replicas"] == 2)
     foreign["status"].update(readyReplicas=2, availableReplicas=2)
     yield "identity-foreign", copy.deepcopy(base), "zero"
+    for kind, source in (("ReplicaSet", "zero"), ("ReplicaSet", "partial"), ("Pod", "partial")):
+        case = copy.deepcopy(base) if source == "zero" else two_ready()
+        objects = case["replicasets" if kind == "ReplicaSet" else "pods"]
+        objects[0]["metadata"]["namespace"] = "other-ns"
+        yield f"identity-{source}-{kind.lower()}-namespace", case, f"{kind}.metadata.namespace"
     case = copy.deepcopy(base)
     case["target_name"] = foreign["metadata"]["ownerReferences"][0]["name"]
     yield "identity-name", case, "metadata.name"
@@ -1006,6 +1011,82 @@ def namespace_cases(replay):
         replay("nsquota-zero-" + mode, case, expected, ())
 
 
+def occupancy_cases(replay):
+    # Delete namespace and phase independently and together. With a stale
+    # quota, losing either observation must not restore a precise estimate.
+    edges = 0
+    zero_seed = fixture("e04-foreign-workload")
+    q = zero_seed["quotas"][0]
+    q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = q["status"]["used"]["pods"] = "1"
+    for role in ("job", "owned", "zero"):
+        if role == "zero":
+            seed = zero_seed
+        else:
+            seed = two_ready()
+            seed["pods"].append({
+                "metadata": {"name": "job", "uid": "job", "namespace": seed["ns"],
+                             "ownerReferences": [{"kind": "Job", "name": "job", "uid": "job"}]},
+                "status": {"phase": "Running"},
+            })
+        index = 0 if role == "owned" else -1
+        results = {}
+        for mask in range(4):
+            case = copy.deepcopy(seed)
+            pod = case["pods"][index]
+            parents = {mask ^ bit: results[mask ^ bit] for bit in (1, 2) if mask & bit}
+            if mask & 1:
+                del pod["metadata"]["namespace"]
+            if mask & 2:
+                del pod["status"]["phase"]
+            expected = ("低于已观察到", "metadata.namespace", "status.phase", "metadata.namespace")[mask]
+            results[mask] = replay(f"occupancy-{role}-{mask:02b}", case, expected, parents)
+            edges += len(parents)
+        if role == "owned":
+            continue
+        for mode, key, value in (("unknown", "phase", "Unknown"), ("phase-null", "phase", None),
+                                 ("blank", "namespace", " "), ("ns-null", "namespace", None),
+                                 ("invalid", "namespace", 7), ("no-status", "phase", None)):
+            case = copy.deepcopy(seed)
+            pod = case["pods"][index]
+            section = "metadata" if key == "namespace" else "status"
+            if mode == "no-status":
+                del pod["status"]
+            else:
+                pod[section][key] = value
+            replay(f"occupancy-{role}-{mode}", case, f"{section}.{key}", ())
+
+    # Known exclusions remain exclusions even if the other field is absent.
+    for mode in ("finished", "outside", "synced", "truncated"):
+        case = copy.deepcopy(zero_seed)
+        pod = case["pods"][-1]
+        if mode == "finished":
+            pod["status"]["phase"] = "Succeeded"
+            del pod["metadata"]["namespace"]
+        elif mode == "outside":
+            pod["metadata"]["namespace"] = "other"
+            del pod["status"]["phase"]
+        elif mode == "synced":
+            q = case["quotas"][0]
+            q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = q["status"]["used"]["pods"] = "2"
+            del pod["status"]["phase"]
+        else:
+            del pod["status"]["phase"]
+            case["data_status"]["pods"] = {"state": "truncated", "seen": 2}
+        expected = "hard ≥2" if mode in ("outside", "finished") else "status.phase"
+        replay("occupancy-zero-" + mode, case, expected, ())
+
+    for role in ("zero", "partial"):
+        case = fixture("e04-foreign-workload") if role == "zero" else two_ready()
+        del case["replicasets"][0]["metadata"]["namespace"]
+        result = replay("occupancy-rs-" + role, copy.deepcopy(case), "ReplicaSet metadata.namespace", ())
+        del case["deployment"]["metadata"]["namespace"]
+        replay("occupancy-both-" + role, case, "ReplicaSet metadata.namespace", {0: result})
+        edges += 1
+    assert edges == 14
+    print(f"Checked {edges} single-field deletions of namespace occupancy")
+
+
+
 def usage_cases(replay):
     # Isolate stale usage, drift in either limit, missing facts and scopes.
     for mode, spec, hard, used, reason in (
@@ -1084,6 +1165,7 @@ def run_combinations(replay):
     target_deletions(replay)
     usage_cases(replay)
     namespace_cases(replay)
+    occupancy_cases(replay)
     partial_deletions(replay)
     for name, case, expected in identity_cases():
         replay(name, case, expected, ())
@@ -1193,7 +1275,26 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-nsquota-" in label:
+    if "-occupancy-" in label:
+        assert zero == ("-occupancy-zero-" in label and not label.endswith("truncated")), label
+        assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        assert precise == expected.startswith("hard ≥"), label
+        assert ("insufficient_evidence" in result) == (not precise), label
+        assert expected in markdown, label
+        if precise:
+            assert expected in result["quota_exceeded"]["detail"], label
+        else:
+            warning = result["insufficient_evidence"]
+            assert expected in "\n".join(warning["evidence"]), label
+            if expected in ("metadata.namespace", "status.phase"):
+                assert "命名空间占用不明" in markdown, label
+                pod = case["pods"][0 if "-owned-" in label else -1]
+                assert any(r["resource_kind"] == "Pod" and r["field_path"] == expected
+                           and r["object_name"] == pod["metadata"]["name"]
+                           for r in warning["evidence_refs"]), label
+            if label.endswith("truncated"):
+                assert "truncated" in markdown, label
+    elif "-nsquota-" in label:
         assert zero == ("-nsquota-zero-" in label), label
         assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
         assert precise == expected.startswith("hard ≥"), label

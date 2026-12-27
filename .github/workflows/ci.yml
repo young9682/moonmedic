@@ -94,12 +94,17 @@ jobs:
           fi
           python -X utf8 eval/scripts/check-pod-evidence.py | tee "$checks"
           for entry in offline api; do
+            test "$(grep -c "^PASS $entry-occupancy-" "$checks")" -eq 32
             for case in identity-replaced-absent identity-recreated-uid-only deficit-complete deficit-lost-0101 deficit-lost-1111 \
               target-floor-full-missing target-quota-truncated-missing target-rollout-full-missing target-value-0 \
               usage-valid-full usage-low-full usage-drift-full usage-both-truncated usage-scoped-full \
               nsquota-job nsquota-current nsquota-truncated nsquota-missing nsquota-combined \
               nsquota-zero-valid nsquota-zero-low nsquota-zero-foreign nsquota-zero-absent \
-              nsquota-zero-duplicate nsquota-zero-foreign-first nsquota-zero-foreign-last; do
+              nsquota-zero-duplicate nsquota-zero-foreign-first nsquota-zero-foreign-last \
+              occupancy-job-01 occupancy-job-10 occupancy-job-11 occupancy-owned-01 occupancy-zero-10 \
+              occupancy-zero-synced occupancy-zero-truncated occupancy-zero-finished occupancy-zero-outside \
+              occupancy-rs-zero occupancy-rs-partial occupancy-both-zero occupancy-both-partial identity-zero-replicaset-namespace \
+              identity-partial-replicaset-namespace identity-partial-pod-namespace; do
               grep -Fxq "PASS $entry-$case" < <(tr -d '\r' < "$checks")
             done
           done

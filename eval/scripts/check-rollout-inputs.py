@@ -10,6 +10,9 @@ root = Path(__file__).resolve().parents[2]
 cli = [os.environ["MOONMEDIC_BIN"]] if os.environ.get("MOONMEDIC_BIN") else ["moon", "run", "cmd/main", "--"]
 base = json.loads((root / "eval/fixtures/rollout-a-full.snapshot.json").read_text(encoding="utf-8"))
 mutations = [
+    (("pods", 3, "status", "phase"), "Unknown"),
+    (("pods", 3, "status"), {}),
+    (("pods", 3, "metadata", "namespace"), None),
     (("data_status",), {"pods": {"state": "truncated", "seen": 4}}),
     (("quotas", 0, "spec"), {}),
     (("quotas", 0, "spec", "scopes"), ["BestEffort"]),
