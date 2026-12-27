@@ -74,3 +74,10 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 同一集群还会用单副本 Deployment 占满最后一个名额，验证仅将 `maxUnavailable` 设为 1 时能否完成更新。这个策略允许更新过程中可用副本降到 0，两个配额上限在试验中均保持为 5。
 
 [外部工具实测](BASELINES.md)覆盖六份准入快照和五份滚动发布快照。后者逐例对照 kubectl 的字段输出、K8sGPT 的告警、HolmesGPT 的回答和 moonmedic 的路径判断。[五例对照及复现方法](BASELINES.md#滚动发布同场对照)
+
+## 命名空间配额对照
+
+运行 `python -X utf8 eval/scripts/check-pod-evidence.py`，检查 `offline-nsquota-*` 和 `api-nsquota-*`。每个入口各 19 例，同时断言 JSON 与 Markdown。
+
+- 目标 2/3 加同命名空间的运行中 Job Pod，配额 2/2 低于可见下限 3，保留拒绝并撤回估算。用量和上限同步到 3/3 时只需补 1 个副本。终态和其他命名空间的 Job Pod 不抬高下限。另测列表截断、目标副本数缺失和配额身份冲突。
+- E04 中目标为零，另有两个 Pending Pod。2/2 可推得 `hard ≥3`，改成 1/1 后仍确认目标为零，但不给上限。删除名称或命名空间、替换命名空间、重复同名对象并交换顺序时，均禁止用可疑对象佐证拒绝。

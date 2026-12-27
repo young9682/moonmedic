@@ -950,6 +950,62 @@ def target_deletions(replay):
     print(f"Checked {edges} single-field deletions of Deployment targets")
 
 
+def namespace_cases(replay):
+    # Namespace consumption changes the lower bound, never the target deficit.
+    for mode, phase, used, expected in (
+        ("job", "Running", 2, "低于已观察到"),
+        ("pending", "Pending", 2, "低于已观察到"),
+        ("current", "Running", 3, "hard ≥4"),
+        ("finished", "Succeeded", 2, "hard ≥3"),
+        ("failed", "Failed", 2, "hard ≥3"),
+        ("outside", "Running", 2, "hard ≥3"),
+        ("truncated", "Running", 2, "低于已观察到"),
+        ("missing", "Running", 2, "低于已观察到"),
+        ("combined", "Running", 2, "metadata.namespace"),
+    ):
+        case = two_ready()
+        ns = "other" if mode == "outside" else case["ns"]
+        case["pods"].append({
+            "metadata": {"name": "job-pod", "uid": "job-pod", "namespace": ns,
+                         "ownerReferences": [{"kind": "Job", "name": "job", "uid": "job"}]},
+            "status": {"phase": phase},
+        })
+        q = case["quotas"][0]
+        q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = q["status"]["used"]["pods"] = str(used)
+        if mode == "truncated":
+            case["data_status"]["pods"] = {"state": "truncated", "seen": 3}
+        elif mode == "missing":
+            del case["deployment"]["spec"]["replicas"]
+        elif mode == "combined":
+            q["metadata"]["namespace"] = "other"
+        replay("nsquota-" + mode, case, expected, ())
+
+    # The target still has zero Pods while two Pending Pods belong to good-api.
+    for mode in ("valid", "low", "foreign", "absent", "null", "blank", "nameless",
+                 "duplicate", "foreign-first", "foreign-last"):
+        case = fixture("e04-foreign-workload")
+        q = case["quotas"][0]
+        expected = "metadata.namespace"
+        if mode == "valid":
+            expected = "hard ≥3"
+        elif mode == "low":
+            q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = q["status"]["used"]["pods"] = "1"
+            expected = "低于已观察到"
+        elif mode == "absent":
+            del q["metadata"]["namespace"]
+        elif mode == "nameless":
+            del q["metadata"]["name"]
+            expected = "metadata.name"
+        elif mode in ("duplicate", "foreign-first", "foreign-last"):
+            other = copy.deepcopy(q)
+            if mode != "duplicate":
+                other["metadata"]["namespace"] = "other"
+            case["quotas"].insert(0 if mode == "foreign-first" else 1, other)
+        else:
+            q["metadata"]["namespace"] = {"foreign": "other", "null": None, "blank": ""}[mode]
+        replay("nsquota-zero-" + mode, case, expected, ())
+
+
 def usage_cases(replay):
     # Isolate stale usage, drift in either limit, missing facts and scopes.
     for mode, spec, hard, used, reason in (
@@ -1027,6 +1083,7 @@ def partial_deletions(replay):
 def run_combinations(replay):
     target_deletions(replay)
     usage_cases(replay)
+    namespace_cases(replay)
     partial_deletions(replay)
     for name, case, expected in identity_cases():
         replay(name, case, expected, ())
@@ -1136,7 +1193,27 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if conflict:
+    if "-nsquota-" in label:
+        assert zero == ("-nsquota-zero-" in label), label
+        assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        assert precise == expected.startswith("hard ≥"), label
+        assert ("insufficient_evidence" in result) == (not precise), label
+        assert expected in markdown, label
+        if precise:
+            assert expected in result["quota_exceeded"]["detail"], label
+        else:
+            warning = result["insufficient_evidence"]
+            assert expected in "\n".join(warning["evidence"]), label
+            if expected.startswith("metadata."):
+                assert not any(r["resource_kind"] == "ResourceQuota"
+                               for r in result["quota_exceeded"]["evidence_refs"]), label
+            else:
+                assert any(r["field_path"] == "observed_namespace_non_terminal_pod_minimum"
+                           and r["observed_value"] == str(len(case["pods"]))
+                           for r in warning["evidence_refs"]), label
+            if label.endswith(("-truncated", "-missing")):
+                assert ("truncated" if label.endswith("-truncated") else "spec.replicas") in markdown, label
+    elif conflict:
         assert report["phase"] == "Unknown" and report["target"] == case["target_name"], label
         assert list(result) == ["insufficient_evidence"] and not report.get("summary"), label
         assert result["insufficient_evidence"]["evidence_refs"][0]["field_path"] == expected, label

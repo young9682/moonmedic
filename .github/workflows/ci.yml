@@ -96,7 +96,10 @@ jobs:
           for entry in offline api; do
             for case in identity-replaced-absent identity-recreated-uid-only deficit-complete deficit-lost-0101 deficit-lost-1111 \
               target-floor-full-missing target-quota-truncated-missing target-rollout-full-missing target-value-0 \
-              usage-valid-full usage-low-full usage-drift-full usage-both-truncated usage-scoped-full; do
+              usage-valid-full usage-low-full usage-drift-full usage-both-truncated usage-scoped-full \
+              nsquota-job nsquota-current nsquota-truncated nsquota-missing nsquota-combined \
+              nsquota-zero-valid nsquota-zero-low nsquota-zero-foreign nsquota-zero-absent \
+              nsquota-zero-duplicate nsquota-zero-foreign-first nsquota-zero-foreign-last; do
               grep -Fxq "PASS $entry-$case" < <(tr -d '\r' < "$checks")
             done
           done
