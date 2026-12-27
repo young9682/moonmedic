@@ -1021,6 +1021,7 @@ def management_cases(replay):
         ("roll-rs", fixture("rollout-a-full"), "blocked"),
         ("roll-pod", fixture("rollout-a-full"), "blocked"),
     ):
+        seed.setdefault("limit_ranges", [])
         source = "replicasets" if role.endswith("rs") else "pods"
         real = seed[source][0]["metadata"]["ownerReferences"][0]
         assert real["controller"] is True
