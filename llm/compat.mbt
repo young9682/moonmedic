@@ -139,7 +139,7 @@ fn extract_content(body : String) -> Result[String, String] {
 ///|
 /// Escape a string for embedding inside a JSON body built by hand.
 fn json_escape(value : String) -> String {
-  let buf = StringBuilder(size_hint=value.length() + 16)
+  let buf = StringBuilder(capacity=value.length() + 16)
   for ch in value {
     match ch {
       '"' => buf.write_string("\\\"")

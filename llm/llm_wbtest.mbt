@@ -13,7 +13,7 @@ test "json_escape handles quotes, newlines and control chars" {
 ///|
 test "extract_content reads choices[0].message.content" {
   let body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"根因是 OOM\"}}]}"
-  inspect(extract_content(body), content="Ok(根因是 OOM)")
+  assert_eq(extract_content(body), Ok("根因是 OOM"))
 }
 
 ///|

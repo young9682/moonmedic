@@ -401,7 +401,7 @@ fn check_owner_chains(
   pods : Array[Json],
   gaps : Array[String],
 ) -> Unit {
-  let seen : Map[String, Bool] = {}
+  let seen : Map[String, Bool] = Map([])
   for rs in sets {
     guard @rules.object_uid(rs) is Some(uid) else { continue }
     if seen.contains(uid) {

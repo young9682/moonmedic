@@ -178,8 +178,8 @@ fn workload_fixture_facts(
   quota_raw : Json,
   events : Array[@rules.EventFact],
   pod_count~ : Int32 = 0,
-  pods_status~ : ListStatus = @snapshot.Available,
-  events_status~ : ListStatus = @snapshot.Available,
+  pods_status~ : @rules.ListStatus = @snapshot.Available,
+  events_status~ : @rules.ListStatus = @snapshot.Available,
 ) -> @rules.WorkloadFacts raise {
   let quotas = match @rules.QuotaFact::from_json(quota_raw) {
     Some(quota) => [quota]

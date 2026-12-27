@@ -1,5 +1,8 @@
 import {
   "moonbitlang/core/string",
-  "moonbitlang/core/json",
   "young9682/moonmedic/snapshot",
 }
+
+import {
+  "moonbitlang/core/json",
+} for "test"

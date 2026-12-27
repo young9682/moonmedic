@@ -46,9 +46,9 @@ pub fn render_markdown(d : @rules.Diagnosis) -> String {
       for item in finding.evidence {
         out.push("  - \{item}")
       }
-      for ref in finding.evidence_refs {
+      for reference in finding.evidence_refs {
         out.push(
-          "  - ⌗ \{ref.resource_kind}/\{ref.object_name} · \{ref.field_path} = \{ref.observed_value}",
+          "  - ⌗ \{reference.resource_kind}/\{reference.object_name} · \{reference.field_path} = \{reference.observed_value}",
         )
       }
       out.push("")
@@ -97,14 +97,14 @@ pub fn render_json(d : @rules.Diagnosis) -> String {
     }
     item["evidence"] = Json::array(evidence)
     let refs : Array[Json] = []
-    for ref in finding.evidence_refs {
+    for reference in finding.evidence_refs {
       let ref_item : Map[String, Json] = Map([])
-      ref_item["source"] = Json::string(ref.source)
-      ref_item["resource_kind"] = Json::string(ref.resource_kind)
-      ref_item["object_name"] = Json::string(ref.object_name)
-      ref_item["field_path"] = Json::string(ref.field_path)
-      ref_item["observed_value"] = Json::string(ref.observed_value)
-      match ref.observed_at {
+      ref_item["source"] = Json::string(reference.source)
+      ref_item["resource_kind"] = Json::string(reference.resource_kind)
+      ref_item["object_name"] = Json::string(reference.object_name)
+      ref_item["field_path"] = Json::string(reference.field_path)
+      ref_item["observed_value"] = Json::string(reference.observed_value)
+      match reference.observed_at {
         Some(at) => ref_item["observed_at"] = Json::string(at)
         None => ()
       }

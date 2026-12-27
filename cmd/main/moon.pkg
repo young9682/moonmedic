@@ -5,7 +5,6 @@ import {
   "young9682/moonmedic/report",
   "young9682/moonmedic/snapshot",
   "young9682/moonmedic/tools",
-  "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/core/env",
   "moonbitlang/core/json",

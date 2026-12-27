@@ -21,7 +21,7 @@ test "build_summary_prompt includes facts, findings and events" {
       evidence_refs: [],
     },
   ]
-  let prompt = build_summary_prompt(facts, findings)
+  let prompt = @llm.build_summary_prompt(facts, findings)
   inspect(prompt.contains("sched_insufficient"), content="true")
   inspect(prompt.contains("FailedScheduling"), content="true")
   inspect(prompt.contains("phase: Unknown"), content="true")
@@ -31,7 +31,7 @@ test "build_summary_prompt includes facts, findings and events" {
 test "build_summary_prompt trims long log tails to 2000 chars" {
   let long_log = "x".repeat(5000)
   let facts = @rules.PodFacts::empty(events=[], logs=long_log)
-  let prompt = build_summary_prompt(facts, [])
+  let prompt = @llm.build_summary_prompt(facts, [])
   inspect(prompt.length() < 5000, content="true")
   inspect(prompt.contains("## 日志尾部"), content="true")
 }

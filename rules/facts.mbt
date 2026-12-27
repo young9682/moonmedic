@@ -354,7 +354,7 @@ fn scaled_budget(raw : Json, replicas : Int32, percent_limit : Int64) -> Int64 {
   }
   let digits = text[:text.length() - 1]
   guard digits.iter().all(fn(c) { c >= '0' && c <= '9' }) else { return -1L }
-  let percent = @string.parse_int64(digits, base=10) catch { _ => return -1L }
+  let percent = @string.parse_int64(digits, radix=10) catch { _ => return -1L }
   guard percent <= percent_limit else { return -1L }
   percent * replicas.to_int64()
 }
@@ -779,7 +779,7 @@ fn read_replica_counts(
   counters : Array[Evidence],
   gaps : Array[String],
 ) -> Map[String, Int32] {
-  let counts : Map[String, Int32] = {}
+  let counts : Map[String, Int32] = Map([])
   let extra = if kind == "Deployment" {
     "updatedReplicas"
   } else {

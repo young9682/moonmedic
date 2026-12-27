@@ -56,7 +56,7 @@ test "arg helpers read typed fields" {
     "name": Json::string("p1"),
     "tail": Json::number(50.0),
   })
-  inspect(arg_str(args, "name"), content="Some(p1)")
+  assert_eq(arg_str(args, "name"), Some("p1"))
   inspect(arg_int(args, "tail") is Some(50), content="true")
   inspect(arg_str(args, "missing") is None, content="true")
 }
