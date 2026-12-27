@@ -660,7 +660,8 @@ def terminating_cases():
     base = fixture("e02-quota-partial-pods")
     base["pods"][0]["metadata"]["deletionTimestamp"] = "2026-11-17T16:10:00Z"
     for obj in (base["deployment"], base["replicasets"][0]):
-        obj["status"] = {"replicas": 0, "terminatingReplicas": 1}
+        obj["status"] = {"replicas": 0, "terminatingReplicas": 1,
+                         "observedGeneration": obj["metadata"]["generation"]}
     for source in ("deployment", "rs", "both"):
         case = copy.deepcopy(base)
         if source == "deployment":
@@ -751,6 +752,8 @@ def combination_cases():
 
     partial = copy.deepcopy(base)
     partial["pods"].pop()
+    for obj in (partial["deployment"], partial["replicasets"][0]):
+        obj["status"].update(replicas=1, observedGeneration=obj["metadata"]["generation"])
     yield "availability-partial", partial, "Available=True"
     partial["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = 1
     yield "availability-min-one", partial, "positive"
@@ -895,7 +898,62 @@ def terminal_deletions(replay):
     print(f"Checked {edges} single-counter deletions with terminal Pods")
 
 
+def partial_deletions(replay):
+    # Two Ready Pods for a desired three, quota 2/2. Dropping one from
+    # the list must never change the supported hard limit from 3 to 4.
+    base = json.loads(json.dumps(known_ready_snapshot()).replace(
+        "used: pods=1, limited: pods=1", "used: pods=2, limited: pods=2"))
+    quota = base["quotas"][0]
+    quota["status"]["hard"]["pods"] = quota["status"]["used"]["pods"] = quota["spec"]["hard"]["pods"] = "2"
+    for obj in (base["deployment"], base["replicasets"][0]):
+        obj["spec"]["replicas"] = 3
+        obj["status"].update(replicas=2, readyReplicas=2, availableReplicas=2)
+    base["deployment"]["status"].update(updatedReplicas=2, unavailableReplicas=1)
+    base["replicasets"][0]["status"]["fullyLabeledReplicas"] = 2
+    second = copy.deepcopy(base["pods"][0])
+    second["metadata"].update(name="second", uid="second")
+    base["pods"].append(second)
+    edges = 0
+    for mode in ("complete", "lost"):
+        seed = copy.deepcopy(base)
+        if mode == "lost":
+            seed["pods"].pop()
+        initial = "positive" if mode == "complete" else "观测冲突"
+        replay("deficit-" + mode, copy.deepcopy(seed), initial, ())
+        for obj in (seed["deployment"], seed["replicasets"][0]):
+            for key in list(obj["status"]):
+                if key.endswith("Replicas"):
+                    del obj["status"][key]
+        verdicts = {}
+        for mask in range(16):
+            case = copy.deepcopy(seed)
+            parents = {}
+            for index, obj in enumerate((case["deployment"], case["replicasets"][0])):
+                for offset, key in enumerate(("replicas", "observedGeneration")):
+                    bit = 1 << (2 * index + offset)
+                    if mask & bit:
+                        del obj["status"][key]
+                        parents[mask ^ bit] = verdicts[mask ^ bit]
+            reason = "代次不完整" if mask & 10 else ("部分副本" if mask else initial)
+            verdicts[mask] = replay(f"deficit-{mode}-{mask:04b}", case, reason, parents)
+            edges += len(parents)
+        case["data_status"]["pods"] = {"state": "truncated", "seen": len(case["pods"])}
+        replay(f"deficit-{mode}-truncated", case, "truncated", ())
+        for kind in ("deployment", "rs"):
+            case = copy.deepcopy(seed)
+            obj = case["deployment"] if kind == "deployment" else case["replicasets"][0]
+            obj["metadata"]["generation"] += 1
+            name = f"deficit-{mode}-{kind}-stale"
+            stale = replay(name, copy.deepcopy(case), "状态过期", ())
+            del obj["status"]["observedGeneration"]
+            replay(name + "-erased", case, "代次不完整", {0: stale})
+            edges += 1
+    assert edges == 68
+    print(f"Checked {edges} single-field deletions with partial replicas")
+
+
 def run_combinations(replay):
+    partial_deletions(replay)
     for name, case, expected in identity_cases():
         replay(name, case, expected, ())
     terminal_deletions(replay)
@@ -955,6 +1013,17 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         for parent, (was_zero, was_precise) in parents.items():
             assert was_precise or not precise, f"{label}: deletion from {parent:04b} restored quota estimate"
             assert was_zero or not zero, f"{label}: deleting evidence from {parent:04b} created a zero verdict"
+    if "-deficit-" in label:
+        assert not zero and "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        assert precise == (expected == "positive"), label
+        if precise:
+            quota = result["quota_exceeded"]
+            assert "hard ≥3" in quota["detail"] and "hard ≥3" in markdown, label
+            for key in ("status.replicas", "metadata.generation", "status.observedGeneration"):
+                assert {r["resource_kind"] for r in quota["evidence_refs"]
+                        if r["field_path"] == key} == {"Deployment", "ReplicaSet"}, label
+        else:
+            assert "至少观察到" in markdown, label
     if "-erase-" in label:
         if "-first-" in label or "-quota-" in label:
             assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
