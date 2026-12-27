@@ -50,9 +50,10 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check zero-Pod invariants, controller generations, missing RS and terminating Pods via snapshots and HTTP
+      - name: Verify that deleting controller evidence cannot create a zero-Pod diagnosis via snapshots or HTTP
         run: |
           set -euo pipefail
+          export PYTHONOPTIMIZE=0
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then
             evidence="$RUNNER_TEMP/pod-evidence"
             export MOONMEDIC_EVIDENCE_DIR="$evidence/offline"

@@ -27,6 +27,8 @@ R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留�
 
 代次回归分别改变 Deployment 和归属 RS 的 `metadata.generation`、`status.observedGeneration`，覆盖旧 RS 漏采、列表截断、配额拒绝和外来 RS。代次只能在同一对象内比较。存在过期、倒置或无效值时保留可核实的拒绝，暂停判零、精确缺口和路径推演。
 
+判零前，Deployment 和每个归属 RS 的两项代次必须齐全且各自相等。对当前状态、三种过期组合、首版、配额拒绝和截断七组输入，分别枚举四项代次字段的 16 种删除组合。文件名 `erase-<场景>-<掩码>` 的低位到高位依次代表 Deployment 的 generation、observedGeneration 和 RS 的 generation、observedGeneration，1 表示已删除。快照和受控 API 各比较 224 对只差一个字段的真实输出，删除字段后不能新增 `workload_no_pods`。
+
 ## 前置条件
 
 - MoonBit 工具链、项目依赖、Bash 与 Python 3

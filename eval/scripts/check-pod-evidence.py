@@ -433,7 +433,7 @@ def missing_state_cases():
         case = copy.deepcopy(base)
         case["deployment"]["status"] = {"replicas": 0, "observedGeneration": 1} if name == "deployment" else {}
         case["replicasets"][0]["status"] = {"replicas": 0} if name == "rs" else {}
-        yield "controller-zero-" + name, case, "zero" if name == "deployment" else "旧 ReplicaSet 漏采"
+        yield "controller-zero-" + name, case, "代次不完整"
 
     for scenario in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
         for name, status in (
@@ -531,7 +531,7 @@ def zero_evidence_cases():
     yield "coverage-no-rs-desired", case, "未覆盖"
     case = copy.deepcopy(lost)
     case["deployment"]["status"]["replicas"] = 0
-    yield "coverage-deployment-total", case, "zero"
+    yield "coverage-deployment-total", case, "代次不完整"
     case = copy.deepcopy(base)
     case["replicasets"][1]["metadata"]["ownerReferences"][0]["uid"] = "foreign"
     yield "coverage-foreign", case, "未覆盖"
@@ -587,7 +587,7 @@ def revision_cases():
         yield f"revision-size-{n}", case, "未覆盖" if n == 1 else "旧 ReplicaSet 漏采"
 
 
-def generation_cases():
+def zero_rollout():
     # Both controllers report zero. The old RS and its three Pods were lost
     # without a page marker. Change only the freshness of the retained counts.
     lost = fixture("rollout-a-full")
@@ -599,6 +599,11 @@ def generation_cases():
     for obj, generation in ((dep, 3), (rs, 2)):
         obj["metadata"]["generation"] = generation
         obj["status"] = {"observedGeneration": generation, "replicas": 0}
+    return lost
+
+
+def generation_cases():
+    lost = zero_rollout()
     yield "generation-current", lost, "zero"
     for stale in ("dep", "rs", "both"):
         case = copy.deepcopy(lost)
@@ -741,7 +746,7 @@ def combination_cases():
                 elif status == "missing":
                     expected = "控制器状态"
                 else:
-                    expected = "zero"
+                    expected = "代次不完整"
                 yield f"{status}-{source}-{state}", case, expected
 
     partial = copy.deepcopy(base)
@@ -790,14 +795,68 @@ def combination_cases():
     yield "quota-zero", fixture("e01-quota-zero-pods"), "zero"
 
 
-def check_combination(label, case, expected, args, env=None, responses=None):
+def run_combinations(replay):
+    for name, case, expected in combination_cases():
+        replay(name, case, expected, ())
+
+    # Each bit removes one generation field, in Deployment then RS order.
+    # Compare every single-deletion edge, not just one ordering of the fields.
+    seeds = []
+    for stale in ("current", "dep", "rs", "both"):
+        base = zero_rollout()
+        if stale in ("dep", "both"):
+            base["deployment"]["status"]["observedGeneration"] = 2
+        if stale in ("rs", "both"):
+            base["replicasets"][0]["status"]["observedGeneration"] = 1
+        seeds.append((stale, base, "zero" if stale == "current" else "状态过期"))
+    seeds.append(("first", fixture("e01-quota-zero-pods"), "zero"))
+    quota = fixture("e01-quota-zero-pods")
+    quota["deployment"]["status"]["replicas"] = 0
+    seeds.append(("quota", quota, "zero"))
+    truncated = zero_rollout()
+    truncated["data_status"] = {"pods": {"state": "truncated", "seen": 0}}
+    seeds.append(("truncated", truncated, "truncated"))
+
+    edges = 0
+    for name, base, initial in seeds:
+        verdicts = {}
+        for mask in range(16):
+            case = copy.deepcopy(base)
+            parents = {}
+            for index, obj in enumerate((case["deployment"], case["replicasets"][0])):
+                for offset, (section, key) in enumerate((("metadata", "generation"),
+                                                         ("status", "observedGeneration"))):
+                    bit = 1 << (2 * index + offset)
+                    if mask & bit:
+                        del obj[section][key]
+                        parents[mask ^ bit] = verdicts[mask ^ bit]
+            label = f"erase-{name}-{mask:04b}"
+            expected = "代次不完整" if mask else initial
+            verdicts[mask] = replay(label, case, expected, parents)
+            edges += len(parents)
+    assert edges == 32 * len(seeds)
+    print(f"Checked {edges} single-field deletions across {len(seeds)} inputs")
+
+
+def check_combination(label, case, expected, args, env=None, responses=None, parents=None):
     report = run_cli(args, env=env)
     result = findings(report)
     markdown = run_cli(args, env=env, markdown=True)
+    zero = "workload_no_pods" in result
+    assert zero == ("[workload_no_pods]" in markdown), label
+    if parents:
+        for parent, was_zero in parents.items():
+            assert was_zero or not zero, f"{label}: deleting evidence from {parent:04b} created a zero verdict"
+    if "-erase-" in label:
+        if "-first-" in label or "-quota-" in label:
+            assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        if "-truncated-" in label:
+            assert "truncated" in markdown, label
+        if not zero:
+            assert "hard ≥" not in markdown, label
     if expected in ("zero", "positive"):
         assert "insufficient_evidence" not in result, (label, result.keys())
-        assert ("workload_no_pods" in result) == (expected == "zero"), label
-        assert ("[workload_no_pods]" in markdown) == (expected == "zero"), label
+        assert zero == (expected == "zero"), label
         if expected == "zero":
             totals = [r for r in result["workload_no_pods"]["evidence_refs"]
                       if r["field_path"] == "status.replicas" and r["observed_value"] == "0"]
@@ -895,14 +954,19 @@ def check_combination(label, case, expected, args, env=None, responses=None):
     else:
         save_evidence(label, responses, report, markdown, api=True)
     print(f"PASS {label}")
+    return zero
 
 
 def offline_combinations():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "combo.json"
-        for name, case, expected in combination_cases():
+
+        def replay(name, case, expected, parents):
             path.write_text(json.dumps(case), encoding="utf-8")
-            check_combination("offline-" + name, case, expected, ["--snapshot", str(path)])
+            return check_combination("offline-" + name, case, expected,
+                                     ["--snapshot", str(path)], parents=parents)
+
+        run_combinations(replay)
 
 
 def api_pages():
@@ -974,7 +1038,10 @@ def api_pages():
             env["MOONMEDIC_SERVER"] = f"http://127.0.0.1:{server.server_port}"
             args = ["--deployment", snapshot["ns"], snapshot["target_name"]]
             original = snapshot
-            for name, snapshot, expected in combination_cases():
+
+            def replay(name, case, expected, parents):
+                nonlocal snapshot
+                snapshot = case
                 server.pages = {}
                 for source in ("pods", "replicasets"):
                     status = snapshot.get("data_status", {}).get(source, {})
@@ -983,7 +1050,10 @@ def api_pages():
                     server.pages[source] = {"metadata": meta, "items": snapshot[source]}
                 cli = ["--deployment", snapshot["ns"], snapshot["target_name"]]
                 server.record = {}
-                check_combination("api-" + name, snapshot, expected, cli, env, server.record)
+                return check_combination("api-" + name, snapshot, expected, cli, env,
+                                         server.record, parents)
+
+            run_combinations(replay)
             snapshot = fixture("e01-quota-zero-pods")
             for source in ("pods", "replicasets"):
                 server.pages = {source: {"metadata": {"remainingItemCount": 1}, "items": []}}
