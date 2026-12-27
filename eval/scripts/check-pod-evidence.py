@@ -433,7 +433,7 @@ def missing_state_cases():
         case = copy.deepcopy(base)
         case["deployment"]["status"] = {"replicas": 0} if name == "deployment" else {}
         case["replicasets"][0]["status"] = {"replicas": 0} if name == "rs" else {}
-        yield "controller-zero-" + name, case, "zero"
+        yield "controller-zero-" + name, case, "zero" if name == "deployment" else "旧 ReplicaSet 漏采"
 
     for scenario in ("e01-quota-zero-pods", "e02-quota-partial-pods"):
         for name, status in (
@@ -484,7 +484,7 @@ def zero_evidence_cases():
         for condition in (False, True):
             for event in (False, True):
                 case = copy.deepcopy(source)
-                case["deployment"]["status"] = {}
+                case["deployment"]["status"] = {"observedGeneration": 1}
                 status = case["replicasets"][0]["status"]
                 if not total:
                     status.pop("replicas")
@@ -525,7 +525,7 @@ def zero_evidence_cases():
     for n in (2, 3, 4):
         case = copy.deepcopy(lost)
         case["replicasets"][0]["spec"]["replicas"] = n
-        yield f"coverage-desired-{n}", case, "未覆盖" if n < 3 else "zero"
+        yield f"coverage-desired-{n}", case, "未覆盖" if n < 3 else "旧 ReplicaSet 漏采"
     case = copy.deepcopy(lost)
     case["replicasets"][0]["spec"].pop("replicas")
     yield "coverage-no-rs-desired", case, "未覆盖"
@@ -540,7 +540,51 @@ def zero_evidence_cases():
         case["data_status"] = {source: {"state": "truncated", "seen": len(case[source])}}
         yield "coverage-truncated-" + source, case, "truncated"
     base["replicasets"][1]["status"]["replicas"] = 0
-    yield "subset-all-totals", base, "zero"
+    yield "subset-all-totals", base, "旧 ReplicaSet 漏采"
+
+
+def revision_cases():
+    # Start with an actual positive control: three Ready old Pods alongside a
+    # full-sized new RS. Remove old objects and counts, without a page marker.
+    live = fixture("rollout-a-full")
+    live.setdefault("limit_ranges", [])
+    live["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxSurge"] = 3
+    live["replicasets"][0]["spec"]["replicas"] = 3
+    revision = "deployment.kubernetes.io/revision"
+    for obj in (live["deployment"], live["replicasets"][0]):
+        obj["metadata"].update(annotations={revision: "2"}, generation=2)
+        obj["status"]["observedGeneration"] = 2
+    yield "revision-live-old", live, "positive"
+    lost = copy.deepcopy(live)
+    lost["replicasets"].pop()
+    lost["pods"] = []
+    lost["deployment"]["status"] = {"observedGeneration": 2}
+    yield "revision-lost-old", lost, "旧 ReplicaSet 漏采"
+    for total in (0, 3):
+        case = copy.deepcopy(lost)
+        case["deployment"]["status"]["replicas"] = total
+        yield f"revision-total-{total}", case, "zero" if total == 0 else "观测冲突"
+
+    # Real first rollout, one missing or inconsistent field at a time.
+    first = fixture("e01-quota-zero-pods")
+    for owner in ("deployment", "rs"):
+        for key in ("revision", "generation", "observedGeneration"):
+            for variant in ("missing", "changed"):
+                case = copy.deepcopy(first)
+                obj = case["deployment"] if owner == "deployment" else case["replicasets"][0]
+                fields = obj["status"] if key == "observedGeneration" else obj["metadata"]
+                field = key
+                if key == "revision":
+                    fields, field = fields["annotations"], revision
+                if variant == "missing":
+                    del fields[field]
+                else:
+                    fields[field] = "2" if key == "revision" else 2
+                yield f"revision-{owner}-{key}-{variant}", case, "旧 ReplicaSet 漏采"
+    for n in (1, 3):
+        case = copy.deepcopy(first)
+        case["replicasets"][0]["spec"]["replicas"] = n
+        yield f"revision-size-{n}", case, "未覆盖" if n == 1 else "旧 ReplicaSet 漏采"
 
 
 def terminating_cases():
@@ -597,6 +641,7 @@ def terminating_cases():
 
 
 def combination_cases():
+    yield from revision_cases()
     yield from terminating_cases()
     yield from zero_evidence_cases()
     yield from missing_state_cases()
@@ -646,7 +691,7 @@ def combination_cases():
         case["deployment"]["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = limit
         label = str(limit).replace("%", "pct")
         yield "allow-zero-" + label, copy.deepcopy(case), "status.replicas"
-        case["replicasets"][0]["status"] = {"replicas": 0}
+        case["replicasets"][0]["status"] = {"replicas": 0, "observedGeneration": 1}
         yield "allow-zero-total-" + label, case, "zero"
 
     for target in ("deployment", "rs", "rs-owner", "pod", "pod-owner"):
@@ -693,8 +738,12 @@ def check_combination(label, case, expected, args, env=None, responses=None):
             totals = [r for r in result["workload_no_pods"]["evidence_refs"]
                       if r["field_path"] == "status.replicas" and r["observed_value"] == "0"]
             assert totals, label
-            if label.endswith("subset-all-totals"):
-                assert {r["object_name"] for r in totals} == {"new", "old"}, label
+            if "replicas" not in case["deployment"].get("status", {}):
+                refs = result["workload_no_pods"]["evidence_refs"]
+                for path in ("metadata.annotations[deployment.kubernetes.io/revision]",
+                             "metadata.generation", "status.observedGeneration"):
+                    assert {r["resource_kind"] for r in refs if r["field_path"] == path
+                            and r["observed_value"] == "1"} == {"Deployment", "ReplicaSet"}, label
         if label.endswith("quota-zero"):
             assert "quota_exceeded" in result, label
     else:
@@ -704,6 +753,13 @@ def check_combination(label, case, expected, args, env=None, responses=None):
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"
                        for ref in result["insufficient_evidence"]["evidence_refs"]), label
+    if expected == "旧 ReplicaSet 漏采":
+        assert "hard ≥" not in markdown, label
+        refs = result["insufficient_evidence"]["evidence_refs"]
+        assert any(r["resource_kind"] == "ReplicaSet" and r["field_path"] == "status.replicas"
+                   and r["observed_value"] == "0" for r in refs), label
+    if "-revision-" in label and "-revision-live-" not in label and case["events"]:
+        assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
     if "-coverage-" in label and expected == "未覆盖":
         refs = result["insufficient_evidence"]["evidence_refs"]
         assert any(r["field_path"] == "spec.replicas" and r["resource_kind"] == "Deployment"
@@ -733,7 +789,7 @@ def check_combination(label, case, expected, args, env=None, responses=None):
             assert result["workload_no_pods"]["confidence"] == 0.9, label
         else:
             assert "hard ≥" not in markdown, label
-    if label.endswith("subset-live-old"):
+    if label.endswith(("subset-live-old", "revision-live-old")):
         assert "rollout_blocked" in result, label
     if "-phase-e0" in label:
         quota = result["quota_exceeded"]

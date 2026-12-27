@@ -23,7 +23,7 @@
 | r04 | 异名同资源与同名异资源 | 保留明确拒绝，禁止引用不匹配的配额状态或推算差额 |
 | r05 | 同名 ReplicaSet 重建，快照保留旧对象的配额拒绝事件 | 拒绝 UID 不匹配的旧事件，保留新对象的通用校验失败。两级控制器均无状态，无法确认零 Pod |
 
-R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留各自的创建失败、配额归因和排除项，同时要求 `insufficient_evidence` 并禁止 `workload_no_pods`。E01、E03 另有归属 RS 的 `status.replicas=0`，仍能确认零实例。
+R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留各自的创建失败、配额归因和排除项，同时要求 `insufficient_evidence` 并禁止 `workload_no_pods`。E01、E03 的唯一归属 RS 与目标同规模、实际副本为零，Deployment 和 RS 的 revision、generation、observedGeneration 均为 1，可在首次发布时佐证零实例。缺少 Deployment 总数时，滚动发布仅凭新版期望数达到或超过目标不能判零。
 
 ## 前置条件
 

@@ -50,7 +50,7 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check zero-Pod invariants, RS coverage and terminating replica counts through snapshots and HTTP
+      - name: Check zero-Pod invariants, missing old revisions and terminating replicas through snapshots and HTTP
         run: |
           set -euo pipefail
           if [[ -n "${MOONMEDIC_BIN:-}" ]]; then
