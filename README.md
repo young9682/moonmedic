@@ -39,7 +39,7 @@ moonmedic:
 ```
                  ┌─────────────────────────────┐
 ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
-                 │ 对象图 / 准入重建 / 因果链   │
+                 │ 对象图 / 拒绝证据 / 配额核验   │
                  └─────────────────────────────┘
                         ↑                  ↑
                  tools(kubemoon)      fixture(JSON)
@@ -48,7 +48,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 1. **快照层** —— `ClusterSnapshot` 把 Pod、Deployment、ReplicaSet、Event、
    ResourceQuota、LimitRange 归一为声明式 JSON。实时集群、`kubectl` 导出、
    录制文件都只是它的来源。
-2. **确定性引擎 `core`** —— 对象图遍历(ownerReferences)、准入失败重建、
+2. **确定性引擎 `core`** —— 对象图遍历(ownerReferences)、准入拒绝证据关联、
    K8s Quantity 算术、因果链与规则仲裁。**不 import kubemoon,也不 import LLM**,
    无集群、无网络即可单测。
 3. **运行时规则** —— 6 条 Pod 规则(OOMKilled / CrashLoop exit 1 /
@@ -70,7 +70,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 
 - **只读护栏**:工具集只含 GET,不对集群做任何变更;修复建议只输出,不执行
 - **证据优先**：报告绑定对象、字段与观测值。配额差额基于明确拒绝、同名同资源的状态及可信的归属 Pod 计数。
-- **确定性内核**:LLM 不产生证据;没有 LLM 也能得到完整因果链
+- **确定性内核**:LLM 不产生证据;没有 LLM 也能核对每项诊断使用的证据
 - **优雅降级**:数据源不可读时在“数据完整性说明”中明确标注,不静默丢失
 - **可回放**:快照 + 期望诊断可离线复现,便于回归与评测
 
@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.22 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.23 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -165,6 +165,16 @@ moon run cmd/main -- prod payments-api
 
 例如，另一个 Deployment 管理的 RS 普通引用了目标 Deployment。即使这个 RS 的实际副本为 0，漏采目标 RS、Pod 和 Deployment 副本计数时，也不能用它证明目标为零。[双入口回归](eval/README.md#控制器归属对照)
 
+独立 Pod 可以合法地没有 `ownerReferences`。未找到目标 Pod 时，工具无法区分独立对象和归属字段漏采。即使这个无归属 Pod 已经终态，也会暂停判零和精确配额建议。终态 Pod 本身不占用名额。已核实的控制器拒绝记录仍然保留。
+
+### 怎样核实拒绝事件
+
+事件必须指向当前对象。工具核对类型、名称和双方的有效 UID，并排除命名空间冲突。旧快照若只有对象名，事件不能用于归因。针对 Pod 的事件过滤也遵循这一规则。
+
+例如，同名 RS 重建后，当前 RS 只报告普通校验失败，旧 RS 曾被配额拒绝。若旧事件的 `involvedObject.uid` 丢失，即使配额仍为 10/10，工具也只把配额标为满载，保留可核实的创建失败，提示 `insufficient_evidence`，不会据此建议 `hard ≥11`。当前 RS 自身的 `ReplicaFailure=True / FailedCreate` 条件可以独立佐证拒绝。已核实的零实例结论不依赖该事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
+
+### 副本和配额的判定边界
+
 归属链也要核对命名空间。指向目标 Deployment 的 ReplicaSet 或指向目标 RS 的 Pod 明确来自其他命名空间时，CLI 仅报 `insufficient_evidence`，退出码为 `1`。归属 RS 的命名空间缺失时暂停判零、配额估算和滚动路径推演，即使 Deployment 同时省略该字段。
 
 部署目标数取自 `spec.replicas`。读取时缺失或无效会报告 `insufficient_evidence`，暂停判零、精确配额建议和发布路径推演。显式 `0` 表示主动缩容，不报零实例故障。
@@ -203,7 +213,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 83 个测试
+moon test          # 85 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
