@@ -90,6 +90,16 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 - `occupancy-rs-*` 删除目标 RS 命名空间，`occupancy-both-*` 再删除 Deployment 命名空间。两组均不能判零或估算上限。
 - `identity-zero-replicaset-namespace` 将 E04 的目标 RS 移到其他命名空间。另用两个 Ready Pod 的输入分别移动归属 RS 或 Pod。三例都只报证据不足并以 1 退出。
 
+## 事件身份与状态删除回归
+
+用 `check-pod-evidence.py` 从 R05 和 E03 生成两组对照。离线前缀为 `offline-`，受控 API 前缀为 `api-`。每组的九个变体分别验证旧 UID、缺失、空串、空白、数字、null、当前 UID、事件命名空间冲突和独立的 RS 条件。
+
+- `eventuid-r05-missing` 仍有当前 RS 的通用校验失败。旧事件丢失 UID 时只保留可验证的创建失败、零实例和配额满载，提示身份缺证，不能用它推导 `hard ≥11`。
+- `eventuid-e03-missing` 保留零实例，缺证事件不能证明 LimitRange 拒绝。两组中的 `current` 和 `condition` 分别用有效事件和 RS 条件独立证明拒绝。
+- `standalone-terminal` 给 E01 增加无归属的 Succeeded Pod。在未找到目标 Pod 时，无法区分独立对象与归属漏采。保留已核实的拒绝，暂停判零和精确建议。
+
+`two-ready-control` 以 E02 派生两个就绪副本，使用 kind 双副本对照中的九项状态字段。移除整个 Pod 列表的内容，保留代次，逐一回放 `readygrid-000000000` 到 `readygrid-111111111`。由低位到高位，1 表示删除 Deployment 的 availableReplicas、conditions、readyReplicas、replicas、updatedReplicas，再删除 RS 的 availableReplicas、fullyLabeledReplicas、readyReplicas、replicas。每个入口的 512 组都应只报告 `insufficient_evidence`。
+
 ## 控制器归属对照
 
 运行 `python -X utf8 eval/scripts/check-pod-evidence.py`。每个入口有 73 组 `manager-*` 反例和对照。离线文件前缀是 `offline-`，受控 API 文件前缀是 `api-`。检查退出码、JSON 和 Markdown。

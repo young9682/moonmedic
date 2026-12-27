@@ -94,6 +94,8 @@ jobs:
           fi
           python -X utf8 eval/scripts/check-pod-evidence.py | tee "$checks"
           for entry in offline api; do
+            test "$(grep -E "^PASS $entry-readygrid-[01]{9}$" < <(tr -d '\r' < "$checks") | sort -u | wc -l)" -eq 512
+            test "$(grep -c "^PASS $entry-eventuid-" "$checks")" -eq 18
             test "$(grep -c "^PASS $entry-manager-" "$checks")" -eq 73
             test "$(grep -c "^PASS $entry-occupancy-" "$checks")" -eq 32
             for case in identity-replaced-absent identity-recreated-uid-only deficit-complete deficit-lost-0101 deficit-lost-1111 \
@@ -106,6 +108,9 @@ jobs:
               occupancy-zero-synced occupancy-zero-truncated occupancy-zero-finished occupancy-zero-outside \
               occupancy-rs-zero occupancy-rs-partial occupancy-both-zero occupancy-both-partial identity-zero-replicaset-namespace \
               identity-partial-replicaset-namespace identity-partial-pod-namespace \
+              two-ready-control standalone-terminal \
+              eventuid-r05-{old,missing,empty,blank,number,null,current,foreign,condition} \
+              eventuid-e03-{old,missing,empty,blank,number,null,current,foreign,condition} \
               manager-empty-rs-ordinary manager-empty-rs-legacy manager-empty-rs-double-first \
               manager-active-pod-implicit manager-roll-pod-first manager-roll-rs-last \
               manager-lost-first manager-lost-last manager-lost-flag manager-lost-implicit manager-lost-truncated \

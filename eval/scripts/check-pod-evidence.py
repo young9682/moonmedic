@@ -1247,7 +1247,85 @@ def partial_deletions(replay):
     print(f"Checked {edges} single-field deletions with partial replicas")
 
 
+def event_cases(replay):
+    # Keep the current validation error in R05. Only the old quota event varies.
+    r05 = fixture("r05-recreated-replicaset")
+    r05.update(limit_ranges=[], quotas=[{
+        "metadata": {"name": "compute", "namespace": r05["ns"]},
+        "spec": {"hard": {"pods": "10"}},
+        "status": {"hard": {"pods": "10"}, "used": {"pods": "10"}},
+    }])
+    for obj in (r05["deployment"], r05["replicasets"][0]):
+        obj["metadata"]["generation"] = 1
+        obj["status"] = {"observedGeneration": 1, "replicas": 0}
+    e03 = fixture("e03-limitrange-reject")
+    e03["events"] = [e for e in e03["events"] if e["reason"] == "FailedCreate"
+                     and e["involvedObject"]["kind"] == "ReplicaSet"][:1]
+    for seed, base in (("r05", r05), ("e03", e03)):
+        for obj in (base["deployment"], base["replicasets"][0]):
+            obj["status"].pop("conditions", None)
+        rs = base["replicasets"][0]["metadata"]
+        for variant, uid in (("old", "rs-deleted"), ("missing", None), ("empty", ""),
+                             ("blank", " "), ("number", 1), ("null", None),
+                             ("current", rs["uid"]), ("foreign", rs["uid"]),
+                             ("condition", None)):
+            case = copy.deepcopy(base)
+            event = case["events"][0]
+            ref = event["involvedObject"]
+            assert ref["name"] == rs["name"]
+            if variant in ("missing", "condition"):
+                del ref["uid"]
+            else:
+                ref["uid"] = uid
+            if variant == "foreign":
+                event.setdefault("metadata", {})["namespace"] = "other"
+            if variant == "condition":
+                case["replicasets"][0]["status"]["conditions"] = [{
+                    "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
+                    "message": event["message"],
+                }]
+            replay(f"eventuid-{seed}-{variant}", case, variant, ())
+    # A standalone object with no owner may be unrelated or have lost its
+    # ownership fields. It does not consume quota after reaching Succeeded.
+    case = fixture("e01-quota-zero-pods")
+    case["pods"].append({"metadata": {"namespace": case["ns"], "uid": "debug", "name": "debug"},
+                         "status": {"phase": "Succeeded"}})
+    case["data_status"]["pods"] = "available"
+    replay("standalone-terminal", case, "ownerReferences", ())
+
+
+def ready_deletions(replay):
+    # Reproduce the nine fields of the kind two-Ready control. Keep both
+    # observedGeneration values and silently lose the entire Pod list.
+    case = two_ready()
+    case.update(events=[], quotas=[], limit_ranges=[])
+    dep, rs = case["deployment"], case["replicasets"][0]
+    for obj in (dep, rs):
+        obj["spec"]["replicas"] = 2
+        obj["status"] = {"observedGeneration": obj["metadata"]["generation"],
+                         "availableReplicas": 2, "readyReplicas": 2, "replicas": 2}
+    dep["status"].update(updatedReplicas=2, conditions=[
+        {"type": "Available", "status": "True", "reason": "MinimumReplicasAvailable"},
+        {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"},
+    ])
+    rs["status"]["fullyLabeledReplicas"] = 2
+    replay("two-ready-control", copy.deepcopy(case), "healthy", ())
+    case["pods"] = []
+    fields = [(level, key) for level, obj in enumerate((dep, rs))
+              for key in sorted(obj["status"]) if key != "observedGeneration"]
+    assert len(fields) == 9
+    for mask in range(1 << len(fields)):
+        sample = copy.deepcopy(case)
+        objects = sample["deployment"], sample["replicasets"][0]
+        for bit, (level, key) in enumerate(fields):
+            if mask & (1 << bit):
+                del objects[level]["status"][key]
+        replay(f"readygrid-{mask:09b}", sample, "gap", ())
+
+
 def run_combinations(replay):
+    event_cases(replay)
+    ready_deletions(replay)
     target_deletions(replay)
     usage_cases(replay)
     namespace_cases(replay)
@@ -1362,7 +1440,34 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-manager-" in label:
+    if "-eventuid-" in label:
+        quota = "-r05-" in label
+        rule = "quota_exceeded" if quota else "limitrange_reject"
+        verified = expected in ("current", "condition")
+        uncertain = expected not in ("current", "old", "foreign")
+        assert zero and precise == (verified and quota), label
+        assert (rule in result) == (f"[{rule}]" in markdown) == verified, label
+        assert ("insufficient_evidence" in result) == uncertain, label
+        if uncertain:
+            warning = result["insufficient_evidence"]
+            assert any(ref["field_path"] == "involvedObject.uid" for ref in warning["evidence_refs"]), label
+            assert "involvedObject.uid" in markdown, label
+        if verified:
+            sources = {ref["source"] for ref in result[rule]["evidence_refs"]}
+            assert ("events" if expected == "current" else "replicaset") in sources, label
+            if quota:
+                assert "hard ≥11" in markdown, label
+        elif quota:
+            assert "quota_at_capacity" in result and "replicaset_create_failed" in result, label
+        else:
+            assert "replicaset_create_failed" not in result, label
+    elif "-readygrid-" in label:
+        assert set(result) == {"insufficient_evidence"}, (label, result.keys())
+        assert not zero and not precise and "[insufficient_evidence]" in markdown, label
+        check_degraded(report, "归属 Pod 总数无法确定", ready=0)
+    elif label.endswith("-two-ready-control"):
+        assert not result, (label, result.keys())
+    elif "-manager-" in label:
         assert zero == (expected == "zero"), label
         assert precise == (expected in ("zero", "partial")), label
         assert ("insufficient_evidence" in result) == (expected in ("ambiguous", "gap")), label
