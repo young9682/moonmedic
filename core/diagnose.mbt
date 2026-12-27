@@ -66,8 +66,23 @@ fn identity_conflict(
       let kind = field(reference, "kind")
       let same_name = owner_name == Json::string(snapshot.target_name)
       let same_uid = owner == uid
-      let deployment_ref = kind == Json::null() ||
-        kind == Json::string("Deployment")
+      let deployment_ref = match kind {
+        String(value) => value.trim().is_empty() || value == "Deployment"
+        _ => true
+      }
+      // A different UID could be a new incarnation of this target.
+      // Only a known, different name rules that out. A matching UID
+      // remains usable in legacy snapshots that omit the owner name.
+      let known_name = owner_name is String(value) && !value.trim().is_empty()
+      if deployment_ref && !same_uid && !known_name {
+        let rs_name = field(rs_meta, "name").stringify()
+        return Some(
+          (
+            "ReplicaSet.metadata.ownerReferences.name",
+            "RS \{rs_name} 归属名称缺失或无效，UID=\{owner}，无法排除同名 Deployment 重建（目标 UID=\{uid}）",
+          ),
+        )
+      }
       if (deployment_ref && same_name && !same_uid) ||
         (
           same_uid &&

@@ -841,9 +841,28 @@ def identity_cases():
     yield "identity-namespace", case, "metadata.namespace"
     foreign["metadata"]["ownerReferences"][0]["name"] = base["target_name"]
     yield "identity-recreated", copy.deepcopy(base), "ReplicaSet.metadata.ownerReferences"
-    base["replicasets"] = [foreign]
-    base["deployment"]["status"]["replicas"] = 0
-    yield "identity-replaced", copy.deepcopy(base), "ReplicaSet.metadata.ownerReferences"
+    for shape in ("recreated", "replaced"):
+        for variant, value in (("absent", None), ("blank", " "), ("null", None),
+                               ("invalid", 42), ("uid-only", None)):
+            case = copy.deepcopy(base)
+            other = next(rs for rs in case["replicasets"] if rs["status"]["replicas"] == 2)
+            owner = other["metadata"]["ownerReferences"][0]
+            if variant in ("absent", "uid-only"):
+                del owner["name"]
+                if variant == "uid-only":
+                    owner.pop("kind", None)
+            else:
+                owner["name"] = value
+            label = f"identity-{shape}-{variant}"
+            yield label, case, "ReplicaSet.metadata.ownerReferences.name"
+            if variant == "absent":
+                truncated = copy.deepcopy(case)
+                truncated["data_status"]["pods"] = {"state": "truncated", "seen": 2}
+                yield label + "-truncated", truncated, "ReplicaSet.metadata.ownerReferences.name"
+        if shape == "recreated":
+            base["replicasets"] = [foreign]
+            base["deployment"]["status"]["replicas"] = 0
+            yield "identity-replaced", copy.deepcopy(base), "ReplicaSet.metadata.ownerReferences"
     base["data_status"]["pods"] = {"state": "truncated", "seen": 2}
     yield "identity-replaced-truncated", base, "ReplicaSet.metadata.ownerReferences"
 
@@ -1066,7 +1085,7 @@ def offline_combinations():
 def api_pages():
     snapshot = known_ready_snapshot()
     filler = {
-        "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"uid": "foreign-dep"}]}
+        "metadata": {"name": "foreign", "uid": "foreign", "ownerReferences": [{"uid": "foreign-dep", "kind": "Deployment", "name": "foreign"}]}
     }
 
     # Exact page size must not introduce 999 duplicate identities.
