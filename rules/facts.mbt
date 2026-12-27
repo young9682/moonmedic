@@ -388,6 +388,43 @@ fn availability_floor(fields : Map[String, Json], desired : Int32) -> Int32? {
 }
 
 ///|
+/// A full-sized new RS is not evidence that an older revision is absent.
+/// Only fall back to RS counts for a corroborated initial creation.
+fn observed_first_revision(
+  raw : Json,
+  kind : String,
+  refs : Array[Evidence],
+) -> Bool {
+  guard raw is Object(obj) &&
+    obj.get("metadata") is Some(Object(meta)) &&
+    meta.get("annotations") is Some(Object(annotations)) &&
+    annotations.get("deployment.kubernetes.io/revision") is Some(String("1")) &&
+    meta.get("generation") is Some(Number(generation, ..)) &&
+    generation == 1.0 &&
+    obj.get("status") is Some(Object(status)) &&
+    status.get("observedGeneration") is Some(Number(observed, ..)) &&
+    observed == 1.0 else {
+    return false
+  }
+  for
+    path in [
+      "metadata.annotations[deployment.kubernetes.io/revision]", "metadata.generation",
+      "status.observedGeneration",
+    ] {
+    refs.push(
+      evidence_ref(
+        source=if kind == "Deployment" { "deployment" } else { "replicaset" },
+        resource_kind=kind,
+        object_name=json_sf(meta, "name").unwrap_or(""),
+        field_path=path,
+        observed_value="1",
+      ),
+    )
+  }
+  true
+}
+
+///|
 /// Build workload facts by walking Deployment -> ReplicaSet -> Pod count.
 /// `pod_count` is the number of Pods whose ownerReference points at any of
 /// the owned ReplicaSets. The count is exact only when pod_count_gaps is empty.
@@ -486,8 +523,7 @@ pub fn WorkloadFacts::from_deployment(
   }
   let mut terminating = 0L
   let mut rs_reported = 0L
-  let mut zero_rs_totals = 0
-  let mut rs_desired = 0L
+  let mut zero_rs : Json? = None
   let owned : Array[ReplicaSetFact] = []
   for raw in replicasets {
     let belongs = match uid {
@@ -508,7 +544,9 @@ pub fn WorkloadFacts::from_deployment(
       let counts = read_replica_counts(
         fields, "ReplicaSet", rs_name, counters, gaps,
       )
-      rs_desired += counts.get("spec.replicas").unwrap_or(0).to_int64()
+      if counts.get("status.replicas") is Some(0) {
+        zero_rs = Some(raw)
+      }
       let deleting = match object_uid(raw) {
         Some(id) => terminating_by_rs.get(id).unwrap_or(0)
         None => 0
@@ -544,9 +582,6 @@ pub fn WorkloadFacts::from_deployment(
       if fields.get("status") is Some(Object(status)) {
         rs_conditions = conditions_from_json(Json::object(status))
       }
-      if counts.get("status.replicas") is Some(0) {
-        zero_rs_totals += 1
-      }
       owned.push({
         name: rs_name,
         desired: counts.get("spec.replicas").unwrap_or(0),
@@ -559,28 +594,33 @@ pub fn WorkloadFacts::from_deployment(
     check_terminating(
       "Deployment", name, deployment_terminating, terminating, gaps,
     )
-    // Subset counts only establish lower bounds. Neither a condition nor a
-    // rejection can certify an empty workload. A nonempty set of owned RS
-    // must cover every total if the Deployment total is missing.
-    let all_rs_zero = !owned.is_empty() && zero_rs_totals == owned.length()
-    // Losing an entire old RS can leave only a new RS with zero Pods.
-    // A shortfall is inconclusive even when it reflects a legitimate rollout.
-    if pod_count == 0 &&
+    // Explicit Deployment totals still require complete lists and no conflicts.
+    if desired > 0 &&
+      pod_count == 0 &&
       !deployment_total_zero &&
-      all_rs_zero &&
-      rs_desired < desired.to_int64() {
-      gaps.push(
-        "归属 ReplicaSet 期望副本合计 \{rs_desired}，未覆盖 Deployment 目标 \{desired}，无法确认零 Pod",
-      )
-    }
-    if pod_count == 0 &&
-      !deployment_total_zero &&
-      !all_rs_zero &&
       reported == 0 &&
       rs_reported == 0L {
-      gaps.push(
-        "控制器状态缺少总副本数佐证：需 Deployment 或全部归属 ReplicaSet 提供 status.replicas 总数，无法确认零 Pod",
-      )
+      if owned.length() != 1 {
+        gaps.push(
+          "控制器状态缺少 Deployment status.replicas，无法排除旧 ReplicaSet 漏采",
+        )
+      } else if zero_rs is Some(rs) {
+        if owned[0].desired < desired {
+          gaps.push(
+            "归属 ReplicaSet 期望副本 \{owned[0].desired}，未覆盖 Deployment 目标 \{desired}，无法确认零 Pod",
+          )
+        } else if owned[0].desired != desired ||
+          !observed_first_revision(deployment_raw, "Deployment", counters) ||
+          !observed_first_revision(rs, "ReplicaSet", counters) {
+          gaps.push(
+            "缺少 Deployment status.replicas，无法排除旧 ReplicaSet 漏采。仅首次发布可用唯一同规模 RS 佐证，两级 revision、generation 和 observedGeneration 均须为 1",
+          )
+        }
+      } else {
+        gaps.push(
+          "控制器状态缺少 status.replicas 总数，无法确认零 Pod",
+        )
+      }
     }
     if reported > active {
       gaps.push(

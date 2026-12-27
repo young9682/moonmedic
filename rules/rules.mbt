@@ -705,7 +705,11 @@ fn rule_workload_no_pods(facts : WorkloadFacts) -> Finding? {
   for counter in facts.replica_evidence {
     if counter.resource_kind == "Deployment" ||
       counter.field_path == "status.replicas" ||
-      counter.field_path == "spec.replicas" {
+      counter.field_path == "spec.replicas" ||
+      counter.field_path ==
+      "metadata.annotations[deployment.kubernetes.io/revision]" ||
+      counter.field_path == "metadata.generation" ||
+      counter.field_path == "status.observedGeneration" {
       evidence.push(
         "\{counter.resource_kind}/\{counter.object_name} \{counter.field_path} = \{counter.observed_value}",
       )

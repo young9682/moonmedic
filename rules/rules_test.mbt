@@ -274,7 +274,7 @@ test "subset zeros, conditions and failed creates cannot certify zero" {
 }
 
 ///|
-test "only complete zero totals from all owned ReplicaSets can replace the Deployment total" {
+test "multiple RS totals cannot replace the Deployment total during a rollout" {
   let dep = @json.parse(
     (
       #|{"metadata":{"uid":"dep"},"spec":{"replicas":2}}
@@ -300,15 +300,12 @@ test "only complete zero totals from all owned ReplicaSets can replace the Deplo
       pods_status=@snapshot.Empty,
       events_status=@snapshot.Empty,
     )
-    inspect(
-      (facts.pod_observation() is Zero) == (status == "{\"replicas\":0}"),
-      content="true",
-    )
+    inspect(facts.pod_observation() is Unknown(0), content="true")
   }
 }
 
 ///|
-test "an RS zero requires sufficient desired coverage when the Deployment total is absent" {
+test "desired coverage alone never excludes a missing older RS" {
   let dep = @json.parse(
     (
       #|{"metadata":{"uid":"dep"},"spec":{"replicas":3}}
@@ -329,7 +326,7 @@ test "an RS zero requires sufficient desired coverage when the Deployment total 
       pods_status=@snapshot.Empty,
       events_status=@snapshot.Empty,
     )
-    inspect((facts.pod_observation() is Zero) == (desired >= 3), content="true")
+    inspect(facts.pod_observation() is Unknown(0), content="true")
   }
 }
 
