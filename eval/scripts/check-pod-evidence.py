@@ -898,7 +898,7 @@ def terminal_deletions(replay):
     print(f"Checked {edges} single-counter deletions with terminal Pods")
 
 
-def partial_deletions(replay):
+def two_ready():
     # Two Ready Pods for a desired three, quota 2/2. Dropping one from
     # the list must never change the supported hard limit from 3 to 4.
     base = json.loads(json.dumps(known_ready_snapshot()).replace(
@@ -913,6 +913,78 @@ def partial_deletions(replay):
     second = copy.deepcopy(base["pods"][0])
     second["metadata"].update(name="second", uid="second")
     base["pods"].append(second)
+    return base
+
+
+def target_deletions(replay):
+    # Only spec.replicas changes along each edge. Never apply the creation
+    # default of one to an incomplete capture to lower the availability floor.
+    edges = 0
+    for mode, seed in (("floor", zero_rollout()), ("zero", zero_rollout()),
+                       ("quota", fixture("e01-quota-zero-pods")),
+                       ("partial", two_ready()), ("rollout", fixture("rollout-a-full"))):
+        seed.setdefault("limit_ranges", [])
+        if mode == "floor":
+            dep = seed["deployment"]
+            dep["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] = 1
+            dep["status"]["conditions"] = [{"type": "Available", "status": "True",
+                                            "reason": "MinimumReplicasAvailable"}]
+        initial = {"floor": "Available=True", "zero": "zero", "quota": "zero"}.get(mode, "positive")
+        for variant in ("full", "truncated"):
+            case = copy.deepcopy(seed)
+            if variant == "truncated":
+                case.setdefault("data_status", {})["pods"] = {"state": "truncated", "seen": len(case["pods"])}
+            name = f"target-{mode}-{variant}"
+            origin = replay(name, copy.deepcopy(case), initial if variant == "full" else "truncated", ())
+            del case["deployment"]["spec"]["replicas"]
+            replay(name + "-missing", case, "spec.replicas", {0: origin})
+            edges += 1
+    for value in ("omit-spec", None, -1, 1.5, "3", 0):
+        case = zero_rollout()
+        if value == "omit-spec":
+            del case["deployment"]["spec"]
+        else:
+            case["deployment"]["spec"]["replicas"] = value
+        replay(f"target-value-{value}", case, "positive" if value == 0 else "spec.replicas", ())
+    assert edges == 10
+    print(f"Checked {edges} single-field deletions of Deployment targets")
+
+
+def usage_cases(replay):
+    # Isolate stale usage, drift in either limit, missing facts and scopes.
+    for mode, spec, hard, used, reason in (
+        ("valid", "2", "2", "2", "positive"),
+        ("external", "3", "3", "3", "positive"),
+        ("low", "1", "1", "1", "低于已观察到"),
+        ("low-only", "2", "2", "1", "低于已观察到"),
+        ("drift", "3", "2", "2", "spec.hard.pods"),
+        ("both", "2", "1", "1", "spec.hard.pods"),
+        ("no-limit", None, "2", "2", "spec.hard.pods"),
+        ("no-usage", "2", "2", None, "status.used.pods"),
+        ("no-status-limit", "2", None, "2", "status.hard.pods"),
+        ("scoped", "1", "1", "1", "存在作用域"),
+    ):
+        for variant in ("full", "missing", "truncated"):
+            case = two_ready()
+            quota = case["quotas"][0]
+            for counts, value in ((quota["spec"]["hard"], spec), (quota["status"]["hard"], hard),
+                                  (quota["status"]["used"], used)):
+                if value is None:
+                    del counts["pods"]
+                else:
+                    counts["pods"] = value
+            if mode == "scoped":
+                quota["spec"]["scopes"] = ["BestEffort"]
+            if variant == "missing":
+                del case["deployment"]["spec"]["replicas"]
+            elif variant == "truncated":
+                case["data_status"]["pods"] = {"state": "truncated", "seen": 2}
+            expected = reason if variant == "full" else {"missing": "spec.replicas", "truncated": "truncated"}[variant]
+            replay(f"usage-{mode}-{variant}", case, expected, ())
+
+
+def partial_deletions(replay):
+    base = two_ready()
     edges = 0
     for mode in ("complete", "lost"):
         seed = copy.deepcopy(base)
@@ -953,6 +1025,8 @@ def partial_deletions(replay):
 
 
 def run_combinations(replay):
+    target_deletions(replay)
+    usage_cases(replay)
     partial_deletions(replay)
     for name, case, expected in identity_cases():
         replay(name, case, expected, ())
@@ -1013,6 +1087,37 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         for parent, (was_zero, was_precise) in parents.items():
             assert was_precise or not precise, f"{label}: deletion from {parent:04b} restored quota estimate"
             assert was_zero or not zero, f"{label}: deleting evidence from {parent:04b} created a zero verdict"
+    if "-target-" in label:
+        if "-truncated" in label:
+            assert "truncated" in markdown, label
+        if "-quota-" in label or "-partial-" in label:
+            assert "quota_exceeded" in result and precise == label.endswith("-full"), label
+        if "-rollout-" in label:
+            assert ("rollout_blocked" in result) == label.endswith("-full"), label
+        if expected == "spec.replicas":
+            refs = result["insufficient_evidence"]["evidence_refs"]
+            assert not any(r["resource_kind"] == "Deployment" and r["field_path"] == "spec.replicas"
+                           for r in refs), label
+            assert not zero and not precise, label
+    if "-usage-" in label:
+        assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        assert not zero and precise == (expected == "positive"), label
+        if precise:
+            limit = "hard ≥4" if "-external-" in label else "hard ≥3"
+            assert limit in result["quota_exceeded"]["detail"] and limit in markdown, label
+        else:
+            warning = result["insufficient_evidence"]
+            evidence = "\n".join(warning["evidence"])
+            paths = {r["field_path"] for r in warning["evidence_refs"]}
+            assert expected in evidence and expected in markdown, label
+            if "-low" in label or "-both-" in label:
+                assert "低于已观察到" in evidence and "低于已观察到" in markdown, label
+                assert {"status.used.pods", "observed_non_terminal_pod_minimum"} <= paths, label
+            if "-drift-" in label or "-both-" in label:
+                assert {"spec.hard.pods", "status.hard.pods"} <= paths, label
+            if "-scoped-" in label:
+                assert "存在作用域" in evidence and "低于已观察到" not in evidence, label
+            assert ("归属 Pod 总数无法确定" in evidence) == (not label.endswith("-full")), label
     if "-deficit-" in label:
         assert not zero and "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
         assert precise == (expected == "positive"), label
@@ -1053,7 +1158,8 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "quota_exceeded" in result, label
     else:
         assert "insufficient_evidence" in result, (label, result.keys())
-        check_degraded(report, expected, ready=0)
+        if "-usage-" not in label:
+            check_degraded(report, expected, ready=0)
         assert "[workload_no_pods]" not in markdown and expected in markdown, label
         if expected == "Available=True":
             assert any("conditions" in ref["field_path"] and ref["observed_value"] == "True"

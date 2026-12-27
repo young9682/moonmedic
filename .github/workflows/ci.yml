@@ -79,7 +79,7 @@ jobs:
         run: moon test
       - name: Replay diagnostic fixtures
         run: bash eval/scripts/run-all.sh
-      - name: Check identity loss, zero and partial replica evidence via snapshots and HTTP
+      - name: Check target, ownership and quota evidence via snapshots and HTTP
         run: |
           set -euo pipefail
           test -x "$MOONMEDIC_BIN"
@@ -94,7 +94,9 @@ jobs:
           fi
           python -X utf8 eval/scripts/check-pod-evidence.py | tee "$checks"
           for entry in offline api; do
-            for case in identity-replaced-absent identity-recreated-uid-only deficit-complete deficit-lost-0101 deficit-lost-1111; do
+            for case in identity-replaced-absent identity-recreated-uid-only deficit-complete deficit-lost-0101 deficit-lost-1111 \
+              target-floor-full-missing target-quota-truncated-missing target-rollout-full-missing target-value-0 \
+              usage-valid-full usage-low-full usage-drift-full usage-both-truncated usage-scoped-full; do
               grep -Fxq "PASS $entry-$case" < <(tr -d '\r' < "$checks")
             done
           done

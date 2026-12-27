@@ -29,6 +29,10 @@ R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留�
 
 判零前，Deployment 和每个归属 RS 的两项代次必须齐全且各自相等。对当前状态、三种过期组合、首版、配额拒绝和截断七组输入，分别枚举四项代次字段的 16 种删除组合。文件名 `erase-<场景>-<掩码>` 的低位到高位依次代表 Deployment 的 generation、observedGeneration 和 RS 的 generation、observedGeneration，1 表示已删除。快照和受控 API 各比较 224 对只差一个字段的真实输出，删除字段后不能新增 `workload_no_pods`，也不能恢复精确配额建议。
 
+快照和受控 API 分别检查 10 对只删除 Deployment `spec.replicas` 的输入。文件名 `target-<场景>-<full|truncated>` 为原输入，追加 `-missing` 为删除目标数后的结果。覆盖最低可用数冲突、真实零计数、配额拒绝、部分副本和滚动发布。另测整个 spec 缺失、null、负数、小数、字符串和显式 0。
+
+`usage-<场景>-<full|missing|truncated>` 使用目标 3、两个 Ready Pod 的 E02 派生输入。10 种配额状态分别搭配完整输入、缺少目标数或 Pod 列表截断。有效的 2/2 与含额外占用的 3/3 分别支持 `hard ≥3` 和 `hard ≥4`。用量低于观察下限、配置与状态上限不符、两者同时冲突、字段缺失或存在作用域时，保留拒绝并暂停估算。单独的配额冲突不改变已核实的 Pod 计数。
+
 `identity-recreated` 保留两组 RS，`identity-replaced` 只保留异 UID 的 RS 和两个 Ready Pod。分别删除归属名、同时删除名称和类型、替换为空白、null 或数字，或叠加截断。身份无法核实时，两种入口均应退出 1，且只报告证据不足。
 
 `deficit-complete` 与 `deficit-lost` 从 E02 派生，目标 3、配额 2/2，分别可见两个和一个 Ready Pod。去掉辅助计数后，四位掩码从低位到高位为 Deployment 的 replicas、observedGeneration 和 RS 的 replicas、observedGeneration，均指 status 字段。每个入口比较 64 对单字段删除，再对两种输入分别删除两级控制器的过期 observedGeneration，共 68 对。只有证据齐全一致时才应建议 `hard ≥3`，漏采时保留拒绝依据，禁止给出精确值。
