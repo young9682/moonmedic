@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.15 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.16 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -149,6 +149,10 @@ moon run cmd/main -- prod payments-api
 `insufficient_evidence` 的完整报告，再以退出码 `1` 结束。显式指定 Deployment
 和从 Pod 回退到同名 Deployment 时均适用。
 
+当请求名称或命名空间与返回的 Deployment 冲突，或发现同名 Deployment 的不同 UID 时，报告仅包含 `insufficient_evidence`，退出码为 `1`。请在对象稳定后重新采集。只有终态 Pod 时，精确估算配额仍需控制器佐证非终态 Pod 数为零。
+
+`--snapshot` 缺路径、文件不可读、JSON 无效、结构错误或目标类型不受支持时退出 `1`。加 `--json` 可读取 `error.code` 和 `error.message`。目标可读但列表证据不完整时（如 Pod LIST 403），工具仍可生成部分诊断，调用方应检查 `findings`。
+
 ### 环境变量
 
 | 变量 | 说明 | 默认 |
@@ -170,7 +174,7 @@ moon run cmd/main -- prod payments-api
 moon fmt --check   # 格式
 moon check         # 类型检查
 moon build cmd/main
-moon test          # 70 个测试
+moon test          # 73 个测试
 bash eval/scripts/run-all.sh
 ```
 

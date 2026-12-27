@@ -58,12 +58,12 @@ fn identity_conflict(
   for rs in snapshot.replicasets {
     let rs_meta = field(rs, "metadata")
     guard field(rs_meta, "ownerReferences") is Array(refs) else { continue }
-    for ref in refs {
-      guard field(ref, "uid") is String(owner) && @rules.valid_uid(owner) else {
+    for reference in refs {
+      guard field(reference, "uid") is String(owner) && @rules.valid_uid(owner) else {
         continue
       }
-      let owner_name = field(ref, "name")
-      let kind = field(ref, "kind")
+      let owner_name = field(reference, "name")
+      let kind = field(reference, "kind")
       let same_name = owner_name == Json::string(snapshot.target_name)
       let same_uid = owner == uid
       let deployment_ref = kind == Json::null() ||
