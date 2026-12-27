@@ -2,7 +2,7 @@
 
 > MoonBit 写的 Kubernetes 故障证据引擎 —— 给集群请一位会取证的医生。
 
-**2026 MoonBit 黑客松 · 十一月赛参赛项目** · [三分钟演示](docs/DEMO.md)
+**2026 MoonBit 黑客松参赛项目** · [三分钟演示](docs/DEMO.md)
 
 最新验收材料以 GitHub `main` 分支的[项目申报书](https://github.com/young9682/moonmedic/blob/main/docs/项目申报书.md)和[验收与复现说明](https://github.com/young9682/moonmedic/blob/main/docs/ACCEPTANCE.md)为准。Mooncakes 发布包内的文档可能尚未包含该版本的安装复验结果。
 
@@ -105,11 +105,21 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.18 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.19 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
-预期结果同时包含 `quota_exceeded` 和 `workload_no_pods`。换用 `e05-incomplete-evidence.snapshot.json` 时应看到 `insufficient_evidence`，不能据此认定零 Pod。Windows 安装后的可执行文件为 `main.exe`。
+**快速验收**。上述示例使用安装版 CLI。如需复跑全部证据检查，在同一个 Bash 窗口指定刚安装的可执行文件，Windows 可用 Git Bash。
+
+```bash
+export MOONMEDIC_BIN="$PWD/_build/consumer/bin/main"
+if [[ -f "$MOONMEDIC_BIN.exe" ]]; then
+  export MOONMEDIC_BIN="$(cygpath -m "$MOONMEDIC_BIN.exe")"
+fi
+python -X utf8 eval/scripts/check-pod-evidence.py
+```
+
+E01 预期结果同时包含 `quota_exceeded` 和 `workload_no_pods`。换用 `e05-incomplete-evidence.snapshot.json` 时应看到 `insufficient_evidence`，不能据此认定零 Pod。Windows 安装后的可执行文件为 `main.exe`。
 
 ## 开发
 
@@ -150,7 +160,12 @@ moon run cmd/main -- prod payments-api
 和从 Pod 回退到同名 Deployment 时均适用。
 
 当请求名称或命名空间与返回的 Deployment 冲突，发现同名 Deployment 的不同 UID，或 RS 指向不同 Deployment UID 却缺少有效归属名称时，报告仅包含 `insufficient_evidence`，退出码为 `1`。请在对象稳定后重新采集。
+
+部署目标数取自 `spec.replicas`。读取时缺失或无效会报告 `insufficient_evidence`，暂停判零、精确配额建议和发布路径推演。显式 `0` 表示主动缩容，不报零实例故障。
+
 若观察到的非终态 Pod 数大于零但少于目标，Deployment 和各归属 RS 的代次须完整且各自一致，实际副本数须与观察到的活动 Pod 相符。否则仅报告观察下限，保留有依据的配额拒绝，暂停精确估算和路径推演。例如目标 3、配额 2/2、两副本就绪时建议 `hard ≥3`。漏采一个 Pod 且控制器计数缺失时，不会误报 `hard ≥4`。只有终态 Pod 时，精确估算仍需控制器佐证非终态 Pod 数为零。
+
+无作用域的 `pods` 配额还需满足两项条件。配置上限 `spec.hard.pods` 与状态上限 `status.hard.pods` 一致，`status.used.pods` 不低于已观察到的归属非终态 Pod 数。例如已看到两个运行中 Pod，配额却只报告 1/1 时，仍保留明确的配额拒绝并提示证据不足，不给出上限建议。带作用域的配额也不按全部归属 Pod 估算。
 
 `--snapshot` 缺路径、文件不可读、JSON 无效、结构错误或目标类型不受支持时退出 `1`。加 `--json` 可读取 `error.code` 和 `error.message`。目标可读但列表证据不完整时（如 Pod LIST 403），工具仍可生成部分诊断，调用方应检查 `findings`。
 
@@ -178,7 +193,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 75 个测试
+moon test          # 77 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
