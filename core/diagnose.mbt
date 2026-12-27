@@ -59,69 +59,69 @@ fn identity_conflict(
   let owned : Map[String, Bool] = Map([])
   for rs in snapshot.replicasets {
     let rs_meta = field(rs, "metadata")
-    guard field(rs_meta, "ownerReferences") is Array(refs) else { continue }
-    for reference in refs {
-      guard field(reference, "uid") is String(owner) && @rules.valid_uid(owner) else {
-        continue
+    // Preserve identity-conflict reporting even when the selected
+    // controller lost its kind. Such a reference never proves membership.
+    let reference = match @rules.controller_owner(rs) {
+      Managed(ref_) | MissingControllerKind(ref_) => ref_
+      _ => continue
+    }
+    guard field(reference, "uid") is String(owner) && @rules.valid_uid(owner) else {
+      continue
+    }
+    let owner_name = field(reference, "name")
+    let kind = field(reference, "kind")
+    let same_name = owner_name == Json::string(snapshot.target_name)
+    let same_uid = owner == uid
+    if same_uid {
+      let rs_ns = field(rs_meta, "namespace")
+      if namespace_conflict(rs, snapshot.ns) {
+        return Some(("ReplicaSet.metadata.namespace", rs_ns.stringify()))
       }
-      let owner_name = field(reference, "name")
-      let kind = field(reference, "kind")
-      let same_name = owner_name == Json::string(snapshot.target_name)
-      let same_uid = owner == uid
-      if same_uid {
-        let rs_ns = field(rs_meta, "namespace")
-        if namespace_conflict(rs, snapshot.ns) {
-          return Some(("ReplicaSet.metadata.namespace", rs_ns.stringify()))
-        }
-        if @rules.object_uid(rs) is Some(id) {
-          owned[id] = true
-        }
+      if @rules.object_uid(rs) is Some(id) {
+        owned[id] = true
       }
-      let deployment_ref = match kind {
-        String(value) => value.trim().is_empty() || value == "Deployment"
-        _ => true
-      }
-      // A different UID could be a new incarnation of this target.
-      // Only a known, different name rules that out. A matching UID
-      // remains usable in legacy snapshots that omit the owner name.
-      let known_name = owner_name is String(value) && !value.trim().is_empty()
-      if deployment_ref && !same_uid && !known_name {
-        let rs_name = field(rs_meta, "name").stringify()
-        return Some(
-          (
-            "ReplicaSet.metadata.ownerReferences.name",
-            "RS \{rs_name} 归属名称缺失或无效，UID=\{owner}，无法排除同名 Deployment 重建（目标 UID=\{uid}）",
-          ),
-        )
-      }
-      if (deployment_ref && same_name && !same_uid) ||
+    }
+    let deployment_ref = match kind {
+      String(value) => value.trim().is_empty() || value == "Deployment"
+      _ => true
+    }
+    // A different UID could be a new incarnation of this target.
+    // Only a known, different name rules that out. A matching UID
+    // remains usable in legacy snapshots that omit the owner name.
+    let known_name = owner_name is String(value) && !value.trim().is_empty()
+    if deployment_ref && !same_uid && !known_name {
+      let rs_name = field(rs_meta, "name").stringify()
+      return Some(
         (
-          same_uid &&
-          (!deployment_ref || (owner_name != Json::null() && !same_name))
-        ) {
-        let rs_name = field(rs_meta, "name").stringify()
-        return Some(
-          (
-            "ReplicaSet.metadata.ownerReferences",
-            "RS \{rs_name} → \{owner_name.stringify()} UID=\{owner}，Deployment UID=\{uid}",
-          ),
-        )
-      }
+          "ReplicaSet.metadata.ownerReferences.name",
+          "RS \{rs_name} 归属名称缺失或无效，UID=\{owner}，无法排除同名 Deployment 重建（目标 UID=\{uid}）",
+        ),
+      )
+    }
+    if (deployment_ref && same_name && !same_uid) ||
+      (
+        same_uid &&
+        (!deployment_ref || (owner_name != Json::null() && !same_name))
+      ) {
+      let rs_name = field(rs_meta, "name").stringify()
+      return Some(
+        (
+          "ReplicaSet.metadata.ownerReferences",
+          "RS \{rs_name} → \{owner_name.stringify()} UID=\{owner}，Deployment UID=\{uid}",
+        ),
+      )
     }
   }
   for pod in snapshot.pods {
     if namespace_membership(pod, snapshot.ns) is Elsewhere &&
-      field(field(pod, "metadata"), "ownerReferences") is Array(refs) {
-      for reference in refs {
-        if field(reference, "uid") is String(id) && owned.contains(id) {
-          return Some(
-            (
-              "Pod.metadata.namespace",
-              field(field(pod, "metadata"), "namespace").stringify(),
-            ),
-          )
-        }
-      }
+      @rules.controller_uid(pod, "ReplicaSet") is Some(id) &&
+      owned.contains(id) {
+      return Some(
+        (
+          "Pod.metadata.namespace",
+          field(field(pod, "metadata"), "namespace").stringify(),
+        ),
+      )
     }
   }
   None
@@ -226,14 +226,29 @@ fn diagnose_workload(
       ("ReplicaSet", snapshot.replicasets, deployment_status_known),
       ("Pod", snapshot.pods, deployment_status_known || rs_status_known),
     ] {
-    if objects.iter().any(has_invalid_owner_reference) {
+    let mut ambiguous = false
+    let mut invalid_uid = false
+    let mut unowned = false
+    for obj in objects {
+      match @rules.controller_owner(obj) {
+        UncertainController | MissingControllerKind(_) => ambiguous = true
+        InvalidOwnerUid => invalid_uid = true
+        NoReferences => unowned = true
+        Managed(_) => ()
+      }
+    }
+    if ambiguous {
+      ownership_gaps.push(
+        "\{label} 列表存在无法确认唯一管理控制器的 ownerReferences，需恰好一个有效的 controller=true",
+      )
+    }
+    if invalid_uid {
       ownership_gaps.push(
         "\{label} 列表有对象的归属 UID 缺失或无效",
       )
     }
     // A zero controller count cannot rule out a broken ownership chain.
-    if (!status_known || pod_count == 0) &&
-      objects.iter().any(lacks_owner_references) {
+    if (!status_known || pod_count == 0) && unowned {
       let reason = if status_known {
         "未匹配到归属 Pod，无法排除归属信息缺失"
       } else {
@@ -401,7 +416,7 @@ fn owned_replicasets(
     Some(uid) => {
       let owned = []
       for rs in replicasets {
-        if @rules.owned_by_uid(rs, uid) {
+        if @rules.controller_uid(rs, "Deployment") == Some(uid) {
           owned.push(rs)
         }
       }
@@ -426,38 +441,6 @@ fn has_replica_counts(raw : Json, extra : String) -> Bool {
 }
 
 ///|
-/// An omitted or empty field can represent a genuine ownerless object.
-/// Missing ownership cannot establish zero Pods, even with zero counters.
-fn lacks_owner_references(raw : Json) -> Bool {
-  guard field(raw, "metadata") is Object(metadata) else { return false }
-  match metadata.get("ownerReferences") {
-    None => true
-    Some(Array(refs)) => refs.is_empty()
-    _ => false
-  }
-}
-
-///|
-/// A present reference with an invalid UID leaves ownership unknown even
-/// when controller counters are available.
-fn has_invalid_owner_reference(raw : Json) -> Bool {
-  guard field(raw, "metadata") is Object(metadata) else { return true }
-  match metadata.get("ownerReferences") {
-    None => false
-    Some(Array(refs)) =>
-      refs
-      .iter()
-      .any(fn(reference) {
-        match field(reference, "uid") {
-          String(uid) => !@rules.valid_uid(uid)
-          _ => true
-        }
-      })
-    _ => true
-  }
-}
-
-///|
 /// A namespace-wide Pod list may include other controllers. A known foreign
 /// RS is harmless. A missing RS breaks the chain, even when every UID exists
 /// on the Pod. Labels alone must never establish ownership.
@@ -466,33 +449,39 @@ fn check_owner_chains(
   pods : Array[Json],
   gaps : Array[String],
 ) -> Unit {
-  let seen : Map[String, Bool] = Map([])
+  let seen : Map[String, Json] = Map([])
   for rs in sets {
     guard @rules.object_uid(rs) is Some(uid) else { continue }
     if seen.contains(uid) {
       gaps.push("ReplicaSet 列表存在重复 UID \{uid}")
       return
     }
-    seen[uid] = true
+    seen[uid] = field(field(rs, "metadata"), "name")
   }
   for pod in pods {
-    guard field(field(pod, "metadata"), "ownerReferences") is Array(refs) else {
+    guard @rules.controller_owner(pod) is Managed(owner) &&
+      field(owner, "uid") is String(uid) else {
       continue
     }
-    for owner in refs {
-      if field(owner, "kind") is String(kind) &&
-        kind != "ReplicaSet" &&
-        !kind.is_empty() {
-        continue
-      }
-      if field(owner, "uid") is String(uid) &&
-        @rules.valid_uid(uid) &&
-        !seen.contains(uid) {
+    let is_rs = field(owner, "kind") == Json::string("ReplicaSet")
+    if seen.get(uid) is Some(name) {
+      let owner_name = field(owner, "name")
+      if !is_rs ||
+        (
+          owner_name != Json::null() &&
+          name != Json::null() &&
+          owner_name != name
+        ) {
         gaps.push(
-          "Pod 归属断链：列表中找不到 ownerReferences 指向的 ReplicaSet UID \{uid}",
+          "Pod 管理控制器的 kind 或 name 与 ReplicaSet UID \{uid} 冲突",
         )
         return
       }
+    } else if is_rs {
+      gaps.push(
+        "Pod 归属断链：列表中找不到 ownerReferences 指向的 ReplicaSet UID \{uid}",
+      )
+      return
     }
   }
 }
@@ -539,13 +528,9 @@ fn count_owned_pods(
   Array[String],
 ) {
   let observations : Map[String, @rules.ReplicaObservation] = Map([])
-  let uids : Array[String] = []
   for raw in replicasets {
     match @rules.object_uid(raw) {
-      Some(uid) => {
-        uids.push(uid)
-        observations[uid] = { active: 0, ready: 0, unknown: 0, }
-      }
+      Some(uid) => observations[uid] = { active: 0, ready: 0, unknown: 0, }
       _ => ()
     }
   }
@@ -599,31 +584,30 @@ fn count_owned_pods(
         })
       }
     }
-    for uid in uids {
-      guard @rules.owned_by_uid(pod, uid) else { continue }
-      count += 1
-      match field(status, "phase") {
-        String("Failed") | String("Succeeded") => break
-        String("Running") | String("Pending") => non_terminal_count += 1
-        _ =>
-          // Still an owned object. Allow it in the activity ceiling below,
-          // but never rely on it for an exact quota or rollout calculation.
-          unknown_phase += 1
-      }
-      match field(field(pod, "metadata"), "deletionTimestamp") {
-        Null => observations[uid] = observe_replica(observations[uid], status)
-        String(ts) if !ts.is_empty() =>
-          // Terminal Pods were excluded above. Unknown phases cannot
-          // corroborate a terminating count, even with a timestamp.
-          match field(status, "phase") {
-            String("Pending") | String("Running") =>
-              terminating_by_rs[uid] = terminating_by_rs.get(uid).unwrap_or(0) +
-                1
-            _ => ()
-          }
-        _ => gaps.push("归属 Pod 的 metadata.deletionTimestamp 无效")
-      }
-      break
+    guard @rules.controller_uid(pod, "ReplicaSet") is Some(uid) &&
+      observations.contains(uid) else {
+      continue
+    }
+    count += 1
+    match field(status, "phase") {
+      String("Failed") | String("Succeeded") => continue
+      String("Running") | String("Pending") => non_terminal_count += 1
+      _ =>
+        // Still an owned object. Allow it in the activity ceiling below,
+        // but never rely on it for an exact quota or rollout calculation.
+        unknown_phase += 1
+    }
+    match field(field(pod, "metadata"), "deletionTimestamp") {
+      Null => observations[uid] = observe_replica(observations[uid], status)
+      String(ts) if !ts.is_empty() =>
+        // Terminal Pods were excluded above. Unknown phases cannot
+        // corroborate a terminating count, even with a timestamp.
+        match field(status, "phase") {
+          String("Pending") | String("Running") =>
+            terminating_by_rs[uid] = terminating_by_rs.get(uid).unwrap_or(0) + 1
+          _ => ()
+        }
+      _ => gaps.push("归属 Pod 的 metadata.deletionTimestamp 无效")
     }
   }
   if unknown_phase > 0 {

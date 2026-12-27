@@ -162,12 +162,12 @@ test "quantity parser handles milli, binary and decimal suffixes" {
 const DEPLOYMENT_QUOTA = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api\",\"namespace\":\"prod\",\"uid\":\"dep-1\"},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"replicas\":0,\"readyReplicas\":0,\"availableReplicas\":0,\"conditions\":[{\"type\":\"Progressing\",\"status\":\"False\",\"reason\":\"ProgressDeadlineExceeded\",\"message\":\"ReplicaSet has timed out progressing\"}]}}"
 
 ///|
-const REPLICASET_QUOTA = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"pods \\\"payments-api-7d9f6b-x2k9l\\\" is forbidden: exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}"
+const REPLICASET_QUOTA = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"controller\":true,\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"pods \\\"payments-api-7d9f6b-x2k9l\\\" is forbidden: exceeded quota: compute, requested: pods=1, used: pods=10, limited: pods=10\"}]}}"
 
 ///|
 /// Same ownership, but no ReplicaFailure condition: used to test the
 /// quota-at-capacity warning without a corroborated creation failure.
-const REPLICASET_HEALTHY = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0}}"
+const REPLICASET_HEALTHY = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"controller\":true,\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0}}"
 
 ///|
 const QUOTA_COMPUTE = "{\"metadata\":{\"name\":\"compute\"},\"status\":{\"hard\":{\"pods\":\"10\",\"requests.cpu\":\"4\"},\"used\":{\"pods\":\"10\",\"requests.cpu\":\"4\"}}}"
@@ -272,7 +272,7 @@ test "subset zeros, conditions and failed creates cannot certify zero" {
     )
     let rs = @json.parse(
       (
-        #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]},
+        #|{"metadata":{"uid":"rs","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},
         #| "status":{"fullyLabeledReplicas":0,"conditions":[{"type":"ReplicaFailure","status":"True","reason":"FailedCreate"}]}}
       ),
     )
@@ -299,7 +299,7 @@ test "only matching per-object generations can corroborate explicit zero totals"
     )
     let rs = @json.parse(
       (
-        $|{"metadata":{"uid":"new","ownerReferences":[{"uid":"dep"}],"generation":2},"spec":{"replicas":3},"status":{"observedGeneration":\{rs_seen},"replicas":0}}
+        $|{"metadata":{"uid":"new","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}],"generation":2},"spec":{"replicas":3},"status":{"observedGeneration":\{rs_seen},"replicas":0}}
       ),
     )
     let facts = @rules.WorkloadFacts::from_deployment(
@@ -350,13 +350,13 @@ test "multiple RS totals cannot replace the Deployment total during a rollout" {
   )
   let rs = @json.parse(
     (
-      #|{"metadata":{"uid":"a","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0}}
+      #|{"metadata":{"uid":"a","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0}}
     ),
   )
   for status in ["{}", "{\"replicas\":1}", "{\"replicas\":0}"] {
     let other = @json.parse(
       (
-        $|{"metadata":{"uid":"b","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":\{status}}
+        $|{"metadata":{"uid":"b","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},"spec":{"replicas":1},"status":\{status}}
       ),
     )
     let facts = @rules.WorkloadFacts::from_deployment(
@@ -382,7 +382,7 @@ test "desired coverage alone never excludes a missing older RS" {
   for desired in [0, 1, 2, 3, 4] {
     let rs = @json.parse(
       (
-        $|{"metadata":{"uid":"new","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":\{desired}},"status":{"replicas":0}}
+        $|{"metadata":{"uid":"new","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},"spec":{"replicas":\{desired}},"status":{"replicas":0}}
       ),
     )
     let facts = @rules.WorkloadFacts::from_deployment(
@@ -407,7 +407,7 @@ test "terminating counts need matching evidence per RS and never increase active
   )
   let rs = @json.parse(
     (
-      #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0,"terminatingReplicas":1}}
+      #|{"metadata":{"uid":"rs","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},"spec":{"replicas":1},"status":{"replicas":0,"terminatingReplicas":1}}
     ),
   )
   for id in ["rs", "foreign"] {
@@ -491,7 +491,7 @@ test "a Ready deficit is distinct from a missing condition" {
   )
   let rs = @json.parse(
     (
-      #|{"metadata":{"uid":"rs","ownerReferences":[{"uid":"dep"}]}}
+      #|{"metadata":{"uid":"rs","ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]}}
     ),
   )
   for unknown in [0, 1] {
@@ -681,7 +681,7 @@ const QUOTA_COMPUTE_UNSATURATED = "{\"metadata\":{\"name\":\"compute\"},\"status
 ///|
 /// Fixture: ReplicaFailure with a plain message that never mentions quota —
 /// the cause could be LimitRange, a webhook or RBAC instead.
-const REPLICASET_PLAIN_FAILURE = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"Error creating pod\"}]}}"
+const REPLICASET_PLAIN_FAILURE = "{\"metadata\":{\"generation\":1,\"name\":\"payments-api-7d9f6b\",\"namespace\":\"prod\",\"uid\":\"rs-1\",\"ownerReferences\":[{\"controller\":true,\"uid\":\"dep-1\",\"kind\":\"Deployment\",\"name\":\"payments-api\"}]},\"spec\":{\"replicas\":2},\"status\":{\"observedGeneration\":1,\"readyReplicas\":0,\"conditions\":[{\"type\":\"ReplicaFailure\",\"status\":\"True\",\"reason\":\"FailedCreate\",\"message\":\"Error creating pod\"}]}}"
 
 ///|
 fn finding_rule_ids(facts : @rules.WorkloadFacts) -> Array[String] {
@@ -808,7 +808,7 @@ test "partial totals need current counters from both controller levels" {
   )
   let rs = @json.parse(
     (
-      #|{"metadata":{"uid":"rs","generation":1,"ownerReferences":[{"uid":"dep"}]},"status":{"observedGeneration":1,"replicas":1}}
+      #|{"metadata":{"uid":"rs","generation":1,"ownerReferences":[{"controller":true,"kind":"Deployment","uid":"dep"}]},"status":{"observedGeneration":1,"replicas":1}}
     ),
   )
   for obj in [dep, rs] {
@@ -986,4 +986,63 @@ test "unknown namespace usage blocks estimates without changing target counts" {
     )
     assert_true(facts.pod_observation() is Positive(1))
   }
+}
+
+///|
+test "controller selection ignores dependencies in either order" {
+  let control =
+    #|{"uid":"c","kind":"ReplicaSet","controller":true}
+  let extra =
+    #|{"uid":"x","kind":"ReplicaSet","controller":false}
+  let implicit =
+    #|{"uid":"x","kind":"ReplicaSet"}
+  for
+    refs in [
+      control,
+      "\{extra},\{control}",
+      "\{control},\{extra}",
+      "\{implicit},\{control}",
+    ] {
+    let obj = @json.parse(
+      (
+        $|{"metadata":{"ownerReferences":[\{refs}]}}
+      ),
+    )
+    assert_eq(@rules.controller_uid(obj, "ReplicaSet"), Some("c"))
+    assert_eq(@rules.controller_uid(obj, "Deployment"), None)
+    assert_false(@rules.owned_by_uid(obj, "x"))
+    assert_true(@rules.owned_by_uid(obj, "c"))
+  }
+}
+
+///|
+test "ordinary, omitted, malformed and competing flags never prove control" {
+  for flags in ["false", "null", "1", "\"true\""] {
+    let obj = @json.parse(
+      (
+        $|{"metadata":{"ownerReferences":[{"uid":"x","kind":"Deployment","controller":\{flags}}]}}
+      ),
+    )
+    assert_false(@rules.owned_by_uid(obj, "x"))
+    assert_true(@rules.controller_owner(obj) is UncertainController)
+  }
+  let legacy = @json.parse(
+    (
+      #|{"metadata":{"ownerReferences":[{"uid":"x","kind":"Deployment"}]}}
+    ),
+  )
+  assert_false(@rules.owned_by_uid(legacy, "x"))
+}
+
+///|
+test "even a duplicate controller UID cannot break a controller tie" {
+  let raw = @json.parse(
+    (
+      #|{"metadata":{"ownerReferences":[
+      #| {"controller":true,"uid":"r","kind":"ReplicaSet"},
+      #| {"controller":true,"uid":"r","kind":"ReplicaSet"}]}}
+    ),
+  )
+  assert_true(@rules.controller_owner(raw) is UncertainController)
+  assert_eq(@rules.controller_uid(raw, "ReplicaSet"), None)
 }

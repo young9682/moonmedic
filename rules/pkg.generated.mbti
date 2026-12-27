@@ -7,6 +7,10 @@ import {
 }
 
 // Values
+pub fn controller_owner(@json.Json) -> ControllerOwner
+
+pub fn controller_uid(@json.Json, String) -> String?
+
 pub fn event_matches_object(@json.Json, ns~ : String, kind~ : String, name~ : String, uid? : String) -> Bool
 
 pub fn events_from_items(Array[@json.Json]) -> Array[EventFact]
@@ -45,6 +49,14 @@ pub(all) struct ConditionFact {
   status : String
   reason : String
   message : String
+}
+
+pub(all) enum ControllerOwner {
+  NoReferences
+  InvalidOwnerUid
+  UncertainController
+  MissingControllerKind(@json.Json)
+  Managed(@json.Json)
 }
 
 pub(all) struct Diagnosis {

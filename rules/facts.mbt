@@ -232,20 +232,70 @@ pub fn object_uid(raw : Json) -> String? {
 }
 
 ///|
-/// True when any ownerReference.uid equals `uid`. This is how the workload
-/// path proves that a ReplicaSet (and therefore its Pods) belongs to the
-/// Deployment being diagnosed.
-pub fn owned_by_uid(raw : Json, uid : String) -> Bool {
-  guard valid_uid(uid) else { return false }
-  guard raw is Object(fields) else { return false }
-  guard fields.get("metadata") is Some(Object(meta)) else { return false }
-  guard meta.get("ownerReferences") is Some(Array(refs)) else { return false }
-  for reference in refs {
-    if reference is Object(fields) && json_sf(fields, "uid") == Some(uid) {
-      return true
+/// Resolve management separately from garbage-collection dependencies.
+/// A single UID with no controller flag cannot establish management.
+pub(all) enum ControllerOwner {
+  NoReferences
+  InvalidOwnerUid
+  UncertainController
+  MissingControllerKind(Json)
+  Managed(Json)
+}
+
+///|
+pub fn controller_owner(raw : Json) -> ControllerOwner {
+  guard raw is Object(obj) && obj.get("metadata") is Some(Object(meta)) else {
+    return InvalidOwnerUid
+  }
+  let refs = match meta.get("ownerReferences") {
+    None => return NoReferences
+    Some(Array(items)) => items
+    _ => return UncertainController
+  }
+  if refs.is_empty() {
+    return NoReferences
+  }
+  let mut selected : Json? = None
+  for item in refs {
+    guard item is Object(fields) else { return UncertainController }
+    match fields.get("controller") {
+      Some(flag) if flag == Json::boolean(true) => {
+        if selected is Some(_) {
+          return UncertainController
+        }
+        selected = Some(item)
+      }
+      Some(flag) if flag == Json::boolean(false) => ()
+      None => ()
+      _ => return UncertainController
     }
   }
-  false
+  guard selected is Some(Object(fields)) else { return UncertainController }
+  guard fields.get("uid") is Some(String(uid)) && valid_uid(uid) else {
+    return InvalidOwnerUid
+  }
+  guard fields.get("kind") is Some(String(kind)) &&
+    !kind.trim().is_empty() &&
+    kind.trim().length() == kind.length() else {
+    return MissingControllerKind(Json::object(fields))
+  }
+  Managed(Json::object(fields))
+}
+
+///|
+pub fn controller_uid(raw : Json, kind : String) -> String? {
+  guard controller_owner(raw) is Managed(Object(fields)) &&
+    fields.get("kind") == Some(Json::string(kind)) else {
+    return None
+  }
+  json_sf(fields, "uid")
+}
+
+///|
+/// Only the unique managing controller can establish a workload link.
+pub fn owned_by_uid(raw : Json, uid : String) -> Bool {
+  controller_owner(raw) is Managed(Object(fields)) &&
+  json_sf(fields, "uid") == Some(uid)
 }
 
 ///|
@@ -622,11 +672,19 @@ pub fn WorkloadFacts::from_deployment(
   let mut zero_rs : Json? = None
   let owned : Array[ReplicaSetFact] = []
   for raw in replicasets {
-    let belongs = match uid {
-      Some(value) => owned_by_uid(raw, value)
-      None => false
+    match controller_owner(raw) {
+      UncertainController
+      | MissingControllerKind(_)
+      | NoReferences
+      | InvalidOwnerUid => {
+        gaps.push(
+          "ReplicaSet 缺少唯一有效的管理控制器，无法确认归属",
+        )
+        continue
+      }
+      Managed(_) => ()
     }
-    if !belongs {
+    guard uid is Some(value) && controller_uid(raw, "Deployment") == Some(value) else {
       continue
     }
     if raw is Object(fields) {

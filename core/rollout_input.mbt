@@ -41,22 +41,6 @@ fn template(raw : Json) -> Json? {
 }
 
 ///|
-fn controller_uid(raw : Json, kind : String) -> String? {
-  guard field(field(raw, "metadata"), "ownerReferences") is Array(refs) else {
-    return None
-  }
-  for r in refs {
-    if field(r, "kind") == Json::string(kind) &&
-      field(r, "controller") == Json::boolean(true) &&
-      field(r, "uid") is String(uid) &&
-      @rules.valid_uid(uid) {
-      return Some(uid)
-    }
-  }
-  None
-}
-
-///|
 fn has_zero_replicas(rs : Json) -> Bool {
   count(field(field(rs, "spec"), "replicas")) == 0 &&
   count(field(field(rs, "status"), "replicas")) == 0 &&
@@ -188,7 +172,7 @@ fn rollout_finding(
   let previous : Array[(String, Json)] = []
   for rs in sets {
     let meta = field(rs, "metadata")
-    guard controller_uid(rs, "Deployment") == Some(dep_uid) &&
+    guard @rules.controller_uid(rs, "Deployment") == Some(dep_uid) &&
       field(meta, "namespace") == Json::string(s.ns) &&
       field(meta, "deletionTimestamp") == Json::null() &&
       @rules.object_uid(rs) is Some(uid) &&
@@ -226,7 +210,8 @@ fn rollout_finding(
       Occupied => total += 1
     }
     let deleting = field(meta, "deletionTimestamp") is String(_)
-    if controller_uid(pod, "ReplicaSet") is Some(uid) && owned.contains(uid) {
+    if @rules.controller_uid(pod, "ReplicaSet") is Some(uid) &&
+      owned.contains(uid) {
       if deleting {
         retiring_pods[uid] = retiring_pods.get(uid).unwrap_or(0) + 1
       } else {
