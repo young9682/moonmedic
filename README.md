@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.21 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.22 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -161,6 +161,10 @@ moon run cmd/main -- prod payments-api
 
 当请求名称或命名空间与返回的 Deployment 冲突，发现同名 Deployment 的不同 UID，或 RS 指向不同 Deployment UID 却缺少有效归属名称时，报告仅包含 `insufficient_evidence`，退出码为 `1`。请在对象稳定后重新采集。
 
+副本计数、配额估算和滚动推演共用一条归属规则。沿 Deployment → ReplicaSet → Pod 核对每个子对象的 `ownerReferences`，只跟随唯一明确标记 `controller: true` 且类型和 UID 匹配的管理控制器。普通引用放在数组开头或结尾都不改变管理关系。旧快照若只有 UID、没有控制器标记，或同时标记多个管理控制器，工具报告 `insufficient_evidence`，暂停判零、精确估算和路径推演。建议重新采集，保留原始引用字段。
+
+例如，另一个 Deployment 管理的 RS 普通引用了目标 Deployment。即使这个 RS 的实际副本为 0，漏采目标 RS、Pod 和 Deployment 副本计数时，也不能用它证明目标为零。[双入口回归](eval/README.md#控制器归属对照)
+
 归属链也要核对命名空间。指向目标 Deployment 的 ReplicaSet 或指向目标 RS 的 Pod 明确来自其他命名空间时，CLI 仅报 `insufficient_evidence`，退出码为 `1`。归属 RS 的命名空间缺失时暂停判零、配额估算和滚动路径推演，即使 Deployment 同时省略该字段。
 
 部署目标数取自 `spec.replicas`。读取时缺失或无效会报告 `insufficient_evidence`，暂停判零、精确配额建议和发布路径推演。显式 `0` 表示主动缩容，不报零实例故障。
@@ -199,7 +203,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 80 个测试
+moon test          # 83 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
