@@ -8,38 +8,67 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: Native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONOPTIMIZE: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Install MoonBit toolchain
-        run: curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-      - name: Add moon to PATH
-        run: echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+      - name: Require moonc >= 1.0.0-rc3
+        run: |
+          moon version --all
+          python eval/scripts/check-moonc.py
       - name: moon update (refresh registry index)
         run: moon update
       - name: Install the released CLI from Mooncakes in a fresh consumer
         if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
-          version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$GITHUB_WORKSPACE/moon.mod")
+          temp="$RUNNER_TEMP"
+          exe=main
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temp=$(cygpath -m "$temp")
+            exe=main.exe
+          fi
+          version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"\r?$/\1/p' moon.mod)
           test -n "$version"
-          consumer=$(mktemp -d "$RUNNER_TEMP/moonmedic-consumer.XXXXXX")
-          evidence="$RUNNER_TEMP/pod-evidence"
+          consumer=$(mktemp -d "$temp/moonmedic-consumer.XXXXXX")
+          evidence="$temp/pod-evidence"
           mkdir -p "$consumer/bin" "$evidence"
           cd "$consumer"
           package="young9682/moonmedic/cmd/main@$version"
           printf 'source_revision=%s\npackage=%s\n' "$GITHUB_SHA" "$package" >"$evidence/registry-install.txt"
-          moon version >>"$evidence/registry-install.txt"
+          moon version --all >>"$evidence/registry-install.txt"
           moon install "$package" --bin "$consumer/bin" 2>&1 | tee -a "$evidence/registry-install.txt"
-          test -x "$consumer/bin/main"
-          (cd "$consumer/bin" && sha256sum main) >>"$evidence/registry-install.txt"
-          printf 'MOONMEDIC_BIN=%s\n' "$consumer/bin/main" >>"$GITHUB_ENV"
+          test -x "$consumer/bin/$exe"
+          (cd "$consumer/bin" && sha256sum "$exe") >>"$evidence/registry-install.txt"
+          printf 'MOONMEDIC_BIN=%s\n' "$consumer/bin/$exe" >>"$GITHUB_ENV"
       - name: moon fmt --check
         run: moon fmt --check
-      - name: moon check
-        run: moon check
+      - name: moon check --deny-warn
+        run: moon check --deny-warn
       - name: Build native CLI
-        run: moon build cmd/main
+        run: |
+          set -euo pipefail
+          bin=$(moon build cmd/main --output-json | python -c 'import json, sys, pathlib
+          items = (json.loads(line) for line in sys.stdin)
+          [path] = [v["path"] for v in items if v.get("$message_type") == "artifact" and v["package"].endswith("/cmd/main")]
+          print(pathlib.Path(path).as_posix())')
+          test -x "$bin"
+          # On dispatch, retain the executable installed from Mooncakes.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "MOONMEDIC_BIN=$bin" >> "$GITHUB_ENV"
+          fi
       - name: core dependency boundary
         run: |
           if grep -R -n -E "kubemoon|moonmedic/llm" --include='moon.pkg' core rules snapshot; then
@@ -53,12 +82,10 @@ jobs:
       - name: Check identity, zero and quota evidence invariants and CLI failures via snapshots and HTTP
         run: |
           set -euo pipefail
-          export PYTHONOPTIMIZE=0
+          test -x "$MOONMEDIC_BIN"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            test -x "$MOONMEDIC_BIN"
-          fi
-          if [[ -n "${MOONMEDIC_BIN:-}" ]]; then
             evidence="$RUNNER_TEMP/pod-evidence"
+            if [[ "$RUNNER_OS" == Windows ]]; then evidence=$(cygpath -m "$evidence"); fi
             export MOONMEDIC_EVIDENCE_DIR="$evidence/offline"
             export MOONMEDIC_API_EVIDENCE_DIR="$evidence/controlled-api"
             python -X utf8 eval/scripts/check-pod-evidence.py | tee "$evidence/offline-checks.txt"
@@ -67,22 +94,32 @@ jobs:
           fi
       - name: Check rollout inputs and policy combinations
         run: python eval/scripts/check-rollout-inputs.py
+      - name: Preserve Windows installation and CLI evidence
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-evidence
+          path: ${{ runner.temp }}/pod-evidence
+          if-no-files-found: error
       - name: Start disposable Kubernetes control plane
+        if: runner.os == 'Linux'
         run: kind create cluster --name moonmedic-rollout --image kindest/node:v1.33.1@sha256:050072256b9a903bd914c0b2866828150cb229cea0efe5892e2b644d5dd3b34f --wait 120s
       - name: Verify Deployment evidence under real RBAC denial
+        if: runner.os == 'Linux'
         timeout-minutes: 8
         run: bash eval/scripts/pod-evidence-kind.sh "$RUNNER_TEMP/pod-evidence"
       - name: Preserve RBAC observations
-        if: always()
+        if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: pod-evidence
           path: ${{ runner.temp }}/pod-evidence
       - name: Observe blocked rollout and recovery
+        if: runner.os == 'Linux'
         timeout-minutes: 18
         run: bash eval/scripts/rollout-kind.sh "$RUNNER_TEMP/rollout-evidence"
       - name: Preserve rollout observations
-        if: always()
+        if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: rollout-evidence
