@@ -259,7 +259,8 @@ def offline():
         path.write_text(json.dumps(scaled_to_zero), encoding="utf-8")
         ids = findings(run_cli(["--snapshot", str(path)]))
         assert not FORBIDDEN.intersection(ids), ids
-        assert "replicaset_create_failed" in ids and "insufficient_evidence" in ids, ids
+        assert "replicaset_create_failed" in ids and "quota_exceeded" in ids, ids
+        assert "hard ≥" not in ids["quota_exceeded"]["detail"], ids
         print("PASS scaled-to-zero-with-outstanding-rejection")
 
     # A settled scale-down has no outstanding ReplicaFailure. Do not mix
@@ -681,8 +682,9 @@ def generation_cases():
 
 
 def terminating_cases():
-    # Keep the 1/1 quota and actual rejection from E02, remove active counts.
+    # Replay deletion both with and without a current controller denial.
     base = fixture("e02-quota-partial-pods")
+    conditions = base["replicasets"][0]["status"]["conditions"]
     base["pods"][0]["metadata"]["deletionTimestamp"] = "2026-11-17T16:10:00Z"
     for obj in (base["deployment"], base["replicasets"][0]):
         obj["status"] = {"replicas": 0, "terminatingReplicas": 1,
@@ -693,7 +695,10 @@ def terminating_cases():
             case["replicasets"][0]["status"].pop("terminatingReplicas")
         if source == "rs":
             case["deployment"]["status"].pop("terminatingReplicas")
-        yield "deleting-present-" + source, copy.deepcopy(case), "positive"
+        yield "deleting-present-" + source, copy.deepcopy(case), "event-only"
+        corroborated = copy.deepcopy(case)
+        corroborated["replicasets"][0]["status"]["conditions"] = conditions
+        yield "deleting-confirmed-" + source, corroborated, "positive"
         case["pods"] = []
         yield "deleting-lost-" + source, case, "status.terminatingReplicas"
 
@@ -707,7 +712,7 @@ def terminating_cases():
             pod["metadata"].pop("deletionTimestamp")
         elif mode == "running":
             pod["status"]["phase"] = "Running"
-            expected = "positive"
+            expected = "event-only"
         elif mode == "wrong-rs":
             # The Deployment total matches. The reporting RS is still short.
             other = copy.deepcopy(case["replicasets"][0])
@@ -1348,6 +1353,92 @@ def ready_deletions(replay):
         replay(f"readygrid-{mask:09b}", sample, "gap", ())
 
 
+def cause_cases(replay):
+    """Vary current conditions and event history independently on the same RS."""
+    for live in (0, 1, 2):
+        for cause in ("clear", "full", "webhook", "limit", "quota"):
+            case = two_ready()
+            dep, rs = case["deployment"], case["replicasets"][0]
+            case["pods"] = case["pods"][:live]
+            case["data_status"]["pods"] = "available" if live else "empty"
+            for obj in (dep, rs):
+                obj["spec"]["replicas"] = 2
+                obj["status"].update(replicas=live, readyReplicas=live, availableReplicas=live, conditions=[])
+            dep["status"].update(updatedReplicas=live, unavailableReplicas=2 - live)
+            rs["status"]["fullyLabeledReplicas"] = live
+            q = case["quotas"][0]
+            saturated = cause in ("full", "quota")
+            q["spec"]["hard"]["pods"] = q["status"]["hard"]["pods"] = "2" if saturated else "4"
+            q["status"]["used"]["pods"] = "2" if saturated else str(live)
+
+            # Same UID and different request attempts. A newer message can
+            # corroborate the current condition despite a different Pod name.
+            event = next(e for e in case["events"] if e["reason"] == "FailedCreate")
+            def attempt(name, payload, minute):
+                item = copy.deepcopy(event)
+                stamp = f"2026-11-17T16:{minute}:00Z"
+                item["metadata"].update(name=name, uid=name, creationTimestamp=stamp)
+                item.update(firstTimestamp=stamp, lastTimestamp=stamp, count=1,
+                            message=f'Error creating: pods "{name}" is forbidden: {payload}')
+                return item
+
+            old = attempt("old-quota", "exceeded quota: one-pod, requested: pods=1, used: pods=1, limited: pods=1", 10)
+            old_limit = attempt("old-limit", "maximum memory usage per Container is 32Mi, but limit is 128Mi", 11)
+            reason = {
+                "webhook": 'admission webhook "pod-policy.example.com" denied the request: policy mismatch',
+                "limit": "maximum memory usage per Container is 64Mi, but limit is 256Mi",
+                "quota": "exceeded quota: one-pod, requested: pods=1, used: pods=2, limited: pods=2",
+            }.get(cause)
+            current = []
+            if reason:
+                current = [attempt("current-retry", reason, 12)]
+                for obj in (dep, rs):
+                    obj["status"]["conditions"] = [{
+                        "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
+                        "lastTransitionTime": "2026-11-17T16:12:00Z",
+                        "message": f'pods "latest" is forbidden: {reason}',
+                    }]
+            baseline = []
+            for order, events in (("base", current), ("old", [old] + current),
+                                  ("first", [old, old_limit] + current), ("last", current + [old_limit, old])):
+                sample = copy.deepcopy(case)
+                sample["events"] = events
+                sample["data_status"]["events"] = "available" if events else "empty"
+                replay(f"cause-{live}-{cause}-{order}", sample, (live, cause, order, baseline), ())
+
+
+def check_cause(label, expected, result, markdown):
+    live, cause, order, baseline = expected
+    roots = {key: (f["detail"], f["confidence"]) for key, f in result.items()
+             if f["layer"] == "root_cause"}
+    wanted = {"quota": "quota_exceeded", "limit": "limitrange_reject"}.get(cause)
+    assert set(roots) == ({wanted} if wanted else set()), (label, roots)
+    assert ("workload_no_pods" in result) == (live == 0), label
+    assert ("replicaset_create_failed" in result) == (cause in ("quota", "limit", "webhook")), label
+    assert ("hard ≥" in markdown) == (cause == "quota" and live < 2), label
+    if cause == "quota" and live < 2:
+        assert f"hard ≥{4 - live}" in roots[wanted][0], label
+    for key in ("quota_exceeded", "limitrange_reject", "replicaset_create_failed"):
+        assert (key in result) == (f"[{key}]" in markdown), label
+        if key in result:
+            assert all('pods "old-' not in ref["observed_value"] for ref in result[key]["evidence_refs"]), label
+    if wanted:
+        assert any(ref["source"] == "events" and 'pods "current-retry"' in ref["observed_value"]
+                   for ref in result[wanted]["evidence_refs"]), label
+    if cause == "full":
+        assert "quota_at_capacity" in result, label
+    if order == "base":
+        baseline.append(roots)
+    else:
+        assert roots == baseline[0], label
+        recovered = live == 2 and cause in ("clear", "full")
+        assert ("historical_failed_create" in result) == recovered, label
+        record = result["historical_failed_create" if recovered else "insufficient_evidence"]
+        assert any('pods "old-quota"' in r["observed_value"] for r in record["evidence_refs"]), label
+        if not recovered:
+            assert "时效未判定" in markdown, label
+
+
 def recovery_cases(replay):
     # The release archive is checked into Git. Replay unchanged kind objects
     # before deriving controls, including the second Deployment in the 1/1 run.
@@ -1476,6 +1567,7 @@ def check_recovery(label, expected, result, markdown):
 
 
 def run_combinations(replay):
+    cause_cases(replay)
     recovery_cases(replay)
     event_cases(replay)
     ready_deletions(replay)
@@ -1593,29 +1685,35 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-recovery-" in label:
+    if "-cause-" in label:
+        check_cause(label, expected, result, markdown)
+    elif "-recovery-" in label:
         check_recovery(label, expected, result, markdown)
     elif "-eventuid-" in label:
         quota = "-r05-" in label
         rule = "quota_exceeded" if quota else "limitrange_reject"
-        verified = expected in ("current", "condition")
-        uncertain = expected not in ("current", "old", "foreign")
+        verified = expected == "condition"
+        uid_gap = expected not in ("current", "old", "foreign")
         assert zero and precise == (verified and quota), label
         assert (rule in result) == (f"[{rule}]" in markdown) == verified, label
-        assert ("insufficient_evidence" in result) == uncertain, label
-        if uncertain:
+        assert ("replicaset_create_failed" in result) == verified, label
+        assert ("insufficient_evidence" in result) == (quota or uid_gap or expected == "current"), label
+        if uid_gap:
             warning = result["insufficient_evidence"]
             assert any(ref["field_path"] == "involvedObject.uid" for ref in warning["evidence_refs"]), label
             assert "involvedObject.uid" in markdown, label
+        if expected == "current":
+            assert "时效未判定" in markdown, label
+            refs = result["insufficient_evidence"]["evidence_refs"]
+            assert any(r["source"] == "events" and r["observed_value"] == case["events"][0]["message"]
+                       for r in refs), label
         if verified:
             sources = {ref["source"] for ref in result[rule]["evidence_refs"]}
-            assert ("events" if expected == "current" else "replicaset") in sources, label
+            assert "replicaset" in sources and "events" not in sources, label
             if quota:
                 assert "hard ≥11" in markdown, label
         elif quota:
-            assert "quota_at_capacity" in result and "replicaset_create_failed" in result, label
-        else:
-            assert "replicaset_create_failed" not in result, label
+            assert "quota_at_capacity" in result, label
     elif "-readygrid-" in label:
         assert set(result) == {"insufficient_evidence"}, (label, result.keys())
         assert not zero and not precise and "[insufficient_evidence]" in markdown, label
@@ -1682,6 +1780,10 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         assert list(result) == ["insufficient_evidence"] and not report.get("summary"), label
         assert result["insufficient_evidence"]["evidence_refs"][0]["field_path"] == expected, label
         assert "目标身份冲突" in markdown and expected in markdown and not precise, label
+    elif expected == "event-only" or label.endswith("-reject-1-01"):
+        assert zero == (expected == "zero") and not precise, label
+        check_uncertain_event(result, label)
+        assert "时效未判定" in markdown, label
     elif expected in ("zero", "positive"):
         assert "insufficient_evidence" not in result, (label, result.keys())
         assert zero == (expected == "zero"), label
@@ -1754,7 +1856,7 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         else:
             assert "hard ≥" not in markdown, label
     if "-reject-" in label:
-        event_only_gap = label.endswith("-reject-0-01")
+        event_only_gap = label.endswith(("-reject-0-01", "-reject-1-01"))
         if event_only_gap:
             check_uncertain_event(result, label)
         has_failure = not (label.endswith("-00") or event_only_gap)
