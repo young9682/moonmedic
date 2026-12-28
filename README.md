@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.28 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.29 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -180,6 +180,8 @@ moon run cmd/main -- prod payments-api
 - Deployment 和每个 RS 分别核对自身的 `metadata.generation` 和 `status.observedGeneration`。缺失、无效或不一致时，该控制器的失败条件只作记录。目标数未知、为零或正在删除的控制器同样处理。
 - **先确认还需要创建 Pod。** RS 必须明确报告 `status.replicas < spec.replicas`。两个目标副本都已创建，即使其中一个 Pending 或缺少 Ready，也不能用残留的失败条件判定配额正在阻止创建。
 - 核对归属 RS 的活动副本合计和 Deployment 总数，并用就绪、可用、新版计数检查冲突。Deployment 省略总数时，仅在 RS 合计为零且另有可靠的零实例证据或明确的不可用副本时继续。滚动发布中旧 Pod 仍可用，新版 RS 也可能确实缺副本。
+- **核实新版身份**。归因、恢复与路径分析共用模板匹配，忽略 `pod-template-hash` 标签。必须唯一匹配带 UID 的归属 RS，双方的 revision 注解若冲突则不采信。无法分辨新旧 RS 时，拒绝记录保留为时效未判定。只有单个 RS、两侧都没有模板且活动总数低于部署目标的旧快照，仍可核验创建缺口，不能据此认定恢复。
+- **核对新版副本数**。例如 Deployment 已恢复到 3/3，混入整份旧 RS 列表后，活动总数也可能是 3，但旧版占了全部 3 个。显式 `updatedReplicas` 必须与新版 RS 的活动数相等。活动总数已覆盖目标且缺少新版计数时，还须有正的 `unavailableReplicas` 才继续核验创建失败。这样既能识别旧副本仍在服务的受阻发布，也避免在 Pod 列表 403 或截断时将旧拒绝当成当前根因。[整份 RS 列表对照](eval/README.md#新版身份与整份旧列表)
 - **证据减少不能单独产生新根因。** 监测丢失、403 或列表截断时，保留来自一致控制器计数的独立证据。证据不足时保留拒绝原文，暂停当前归因。单次快照无法识别所有来源同时返回相互吻合的旧状态。[四条不变量与反例](eval/README.md#创建失败与证据缺失)
 - 例如，当前 RS 在 1/2 时报告 Webhook 拒绝，已缩容到 0 的旧 RS 还留有配额失败。即使当前用量为 2/2，也只提示配额已满和已核实的创建失败，不据此建议提高上限。[控制器条件对照](eval/README.md#控制器失败条件的时效)
 
@@ -233,7 +235,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 90 个测试
+moon test          # 91 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
