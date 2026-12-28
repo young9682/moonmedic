@@ -192,6 +192,7 @@ fn diagnose_workload(
       []
     },
   )
+  let confirmed : Map[String, @rules.ReplicaObservation] = Map([])
   let terminating_by_rs : Map[String, Int32] = Map([])
   let namespace_gaps : Array[@rules.Evidence] = []
   let (
@@ -206,6 +207,7 @@ fn diagnose_workload(
     snapshot.ns,
     namespace_gaps,
     terminating_by_rs,
+    confirmed,
   )
   check_owner_chains(snapshot.replicasets, snapshot.pods, ownership_gaps)
   // Missing namespace evidence on a target RS remains a gap even if
@@ -297,7 +299,7 @@ fn diagnose_workload(
     }
   }
   let (facts, rejection) = scope_rejections(
-    snapshot, facts, scoped_replicasets, observations_by_rs,
+    snapshot, facts, scoped_replicasets, observations_by_rs, confirmed,
   )
   let findings = @rules.run_snapshot_workload(
     // The request namespace also covers legacy Deployment metadata omissions.
@@ -539,6 +541,7 @@ fn count_owned_pods(
   ns : String,
   namespace_gaps : Array[@rules.Evidence],
   terminating_by_rs : Map[String, Int32],
+  confirmed : Map[String, @rules.ReplicaObservation],
 ) -> (
   Int32,
   Int32,
@@ -549,7 +552,10 @@ fn count_owned_pods(
   let observations : Map[String, @rules.ReplicaObservation] = Map([])
   for raw in replicasets {
     match @rules.object_uid(raw) {
-      Some(uid) => observations[uid] = { active: 0, ready: 0, unknown: 0, }
+      Some(uid) => {
+        observations[uid] = { active: 0, ready: 0, unknown: 0, }
+        confirmed[uid] = observations[uid]
+      }
       _ => ()
     }
   }
@@ -617,7 +623,16 @@ fn count_owned_pods(
         unknown_phase += 1
     }
     match field(field(pod, "metadata"), "deletionTimestamp") {
-      Null => observations[uid] = observe_replica(observations[uid], status)
+      Null => {
+        observations[uid] = observe_replica(observations[uid], status)
+        // The readiness ceiling includes unknown phases. Only confirmed
+        // non-terminal Pods can contradict an explicit controller count.
+        match field(status, "phase") {
+          String("Pending") | String("Running") =>
+            confirmed[uid] = observe_replica(confirmed[uid], status)
+          _ => ()
+        }
+      }
       String(ts) if !ts.is_empty() =>
         // Terminal Pods were excluded above. Unknown phases cannot
         // corroborate a terminating count, even with a timestamp.

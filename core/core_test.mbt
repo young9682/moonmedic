@@ -238,8 +238,9 @@ test "unavailable Pods list downgrades the workload diagnosis" {
   let ids = finding_ids(result.diagnosis.findings)
   inspect(list_contains(ids, "workload_no_pods"), content="false")
   inspect(list_contains(ids, "insufficient_evidence"), content="true")
-  // The quota root cause survives on its own evidence (event + status.used).
-  inspect(list_contains(ids, "quota_exceeded"), content="true")
+  // A condition missing its generation cannot establish a current failure.
+  inspect(list_contains(ids, "quota_exceeded"), content="false")
+  inspect(list_contains(ids, "replicaset_create_failed"), content="false")
 }
 
 ///|
@@ -350,5 +351,41 @@ test "availability alone cannot prove recovery with missing or stale update evid
         r.source == "events" && r.observed_value.contains("exceeded quota")
       }),
     )
+  }
+}
+
+///|
+test "only current, active and consistent failures reach direct rules and event matching" {
+  for
+    (generation, target, total, current) in [
+      (1, 2, 1, true),
+      (2, 2, 1, false),
+      (1, 0, 1, false),
+      (1, 2, 0, false),
+      (1, 1, 1, false),
+    ] {
+    let raw =
+      $|{"ns":"n","target_kind":"Deployment","target_name":"web",
+      $| "deployment":{"metadata":{"name":"web","uid":"d","generation":1},
+      $|  "spec":{"replicas":2},"status":{"observedGeneration":1,"replicas":1}},
+      $| "replicasets":[{"metadata":{"name":"rs","namespace":"n","uid":"r","generation":\{generation},
+      $|  "ownerReferences":[{"controller":true,"kind":"Deployment","uid":"d"}]},
+      $|  "spec":{"replicas":\{target}},"status":{"observedGeneration":1,"replicas":\{total},
+      $|  "conditions":[{"type":"ReplicaFailure","status":"True","reason":"FailedCreate","message":"denied"}]}}],
+      $| "pods":[{"metadata":{"uid":"p","namespace":"n","ownerReferences":[{"controller":true,"kind":"ReplicaSet","uid":"r"}]},
+      $|  "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}],
+      $| "events":[{"reason":"FailedCreate","message":"denied","involvedObject":{"kind":"ReplicaSet","name":"rs","uid":"r"}}],
+      $| "quotas":[],"limit_ranges":[]}
+    let result = @core.diagnose(
+      @snapshot.ClusterSnapshot::from_json(@json.parse(raw)).unwrap(),
+    )
+    let facts = result.workload_facts.unwrap()
+    assert_eq(!facts.replicasets[0].conditions.is_empty(), current)
+    assert_eq(!facts.events.is_empty(), current)
+    let ids = finding_ids(result.diagnosis.findings)
+    assert_eq(list_contains(ids, "replicaset_create_failed"), current)
+    if !current {
+      assert_true(list_contains(ids, "insufficient_evidence"))
+    }
   }
 }

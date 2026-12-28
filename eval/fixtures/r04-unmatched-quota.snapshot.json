@@ -18,6 +18,7 @@
         "name": "payments-api-demo",
         "namespace": "evaluation",
         "uid": "rs-1",
+        "generation": 1,
         "ownerReferences": [
           {
             "controller": true,
@@ -31,6 +32,7 @@
         "replicas": 2
       },
       "status": {
+        "observedGeneration": 1,
         "conditions": [
           {
             "type": "ReplicaFailure",
