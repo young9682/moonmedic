@@ -340,7 +340,15 @@ test "availability alone cannot prove recovery with missing or stale update evid
       "\"observedGeneration\":2", "\"observedGeneration\":1,\"updatedReplicas\":1",
       "\"observedGeneration\":2,\"updatedReplicas\":0", "\"observedGeneration\":2,\"updatedReplicas\":1,\"terminatingReplicas\":1",
     ] {
-    let ids = finding_ids(recovery_sample(status).diagnosis.findings)
-    inspect(list_contains(ids, "historical_failed_create"), content="false")
+    let result = recovery_sample(status)
+    assert_eq(finding_ids(result.diagnosis.findings), ["insufficient_evidence"])
+    assert_eq(result.workload_facts.unwrap().events.length(), 0)
+    assert_true(
+      result.diagnosis.findings[0].evidence_refs
+      .iter()
+      .any(fn(r) {
+        r.source == "events" && r.observed_value.contains("exceeded quota")
+      }),
+    )
   }
 }
