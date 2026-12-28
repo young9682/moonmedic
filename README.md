@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.26 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.27 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -171,17 +171,22 @@ moon run cmd/main -- prod payments-api
 
 事件必须指向当前对象。工具核对类型、名称和双方的有效 UID，并排除命名空间冲突。旧快照若只有对象名，事件不能用于归因。针对 Pod 的事件过滤也遵循这一规则。
 
-同名 RS 重建后，旧事件丢失 `involvedObject.uid` 时，即使配额为 10/10，也只保留容量提醒和缺证提示。新 RS 的普通校验事件若无失败条件佐证，保留原文，时效未判定。当前 RS 自身的 `ReplicaFailure=True / FailedCreate` 条件可以独立解释拒绝。已核实的零实例结论不依赖事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
+同名 RS 重建后，旧事件丢失 `involvedObject.uid` 时，即使配额为 10/10，也只保留容量提醒和缺证提示。新 RS 的普通校验事件若无失败条件佐证，保留原文，时效未判定。通过代次和副本核验的 RS 的 `ReplicaFailure=True / FailedCreate` 条件可以独立解释拒绝。已核实的零实例结论不依赖事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
 
 ### 发布恢复后，怎样看待旧的拒绝记录
 
-控制器可能在恢复后保留 `FailedCreate`。工具先核实事件身份，再区分三种情况。
+恢复后，旧的 `FailedCreate` 事件和 `ReplicaFailure` 条件可能同时存在。工具先检查条件，再用合格的条件核对事件。即使事件列表为空，也要先判断条件是否仍然有效。
+
+- Deployment 和每个 RS 分别核对自身的 `metadata.generation` 和 `status.observedGeneration`。缺失、无效或不一致时，该控制器的失败条件只作记录。目标数未知、为零或正在删除的控制器同样处理。
+- 若已确认的活动或就绪 Pod 多于控制器相应的显式计数，或 RS 已有足量就绪副本，保留原文并提示证据不足。Deployment 还要检查新版副本数，避免把旧副本可用当作发布完成。漏采 Pod 本身不能推翻另有依据的当前拒绝。
+- 例如，当前 RS 在 1/2 时报告 Webhook 拒绝，已缩容到 0 的旧 RS 还留有配额失败。即使当前用量为 2/2，也只提示配额已满和已核实的创建失败，不据此建议提高上限。[控制器条件对照](eval/README.md#控制器失败条件的时效)
+
 
 | 状态 | 判断依据与输出 |
 |---|---|
 | 当前拒绝 | 同一控制器报告创建失败。事件须与该条件的拒绝正文完整一致才参与当前归因。比较时去掉标准创建前缀和 Pod 名称包装，保留配额名、数值等差异。 |
 | 已恢复 | 两级控制器代次、模板、计数和 Pod 就绪状态共同证明新版全部可用，旧版清空，无当前失败条件。旧拒绝记为 `historical_failed_create`（`related`），满额时保留 `quota_at_capacity`。 |
-| 时效未判定 | 事件身份可信，但无法确认恢复，且当前失败条件缺失或与该事件不符。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
+| 时效未判定 | 条件本身不可靠，或事件身份可信但既无法确认恢复也无匹配的当前条件。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
 
 **副本数和拒绝原因分别判断。** 例如目标 2 个副本、实际 1 个，配额已从 1/1 放宽到 1/4，当前 RS 改报 Webhook 拒绝。旧配额事件仍可查，但无法解释当前失败。若当前条件明确报告配额不足，工具再核对配额用量和副本数，决定能否建议新的上限。[0/2、1/2、2/2 对照](eval/README.md#副本缺口与当前拒绝)
 
@@ -227,7 +232,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 88 个测试
+moon test          # 89 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
