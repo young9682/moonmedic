@@ -1,8 +1,8 @@
 {
-  "forbid_rule_ids": ["quota_exceeded", "limitrange_reject", "workload_no_pods"],
+  "forbid_rule_ids": ["quota_exceeded", "limitrange_reject", "workload_no_pods", "replicaset_create_failed"],
   "expect_findings": {
-    "replicaset_create_failed": {
-      "layer": "mechanism",
+    "insufficient_evidence": {
+      "layer": "insufficient",
       "evidence_refs": [
         {
           "source": "events",
@@ -10,9 +10,6 @@
           "observed_value": "Error creating: pods \"payments-api-demo-new\" is forbidden: spec.template: Invalid value: unsupported field value"
         }
       ]
-    },
-    "insufficient_evidence": {
-      "layer": "insufficient"
     }
   },
   "evidence_contains": ["spec.template: Invalid value: unsupported field value"],

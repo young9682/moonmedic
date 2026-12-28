@@ -296,16 +296,9 @@ fn diagnose_workload(
       unavailable
     }
   }
-  // Scope evidence before applying any rule. A historical request must
-  // neither suppress the current capacity warning nor feed the LLM as live.
-  let history = recovered_rejection(
+  let (facts, rejection) = scope_rejections(
     snapshot, facts, scoped_replicasets, observations_by_rs,
   )
-  let facts = if history is Some(_) {
-    { ..facts, events: facts.events.filter(fn(e) { !e.is_failed_create() }), }
-  } else {
-    facts
-  }
   let findings = @rules.run_snapshot_workload(
     // The request namespace also covers legacy Deployment metadata omissions.
     { ..facts, ns: snapshot.ns, },
@@ -314,8 +307,18 @@ fn diagnose_workload(
     namespace_gaps~,
     event_gaps~,
   )
-  if history is Some(record) {
-    findings.push(record)
+  if rejection is Some(record) {
+    // Preserve the collection gaps and the event evidence under one rule ID.
+    if findings.search_by(fn(f) { f.rule_id == record.rule_id }) is Some(i) {
+      let prior = findings[i]
+      findings[i] = {
+        ..prior,
+        evidence: prior.evidence + record.evidence,
+        evidence_refs: prior.evidence_refs + record.evidence_refs,
+      }
+    } else {
+      findings.push(record)
+    }
   }
   let notes = clone_notes(snapshot.notes)
   if scoped_by_uid &&
