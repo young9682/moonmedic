@@ -83,6 +83,14 @@ def known_ready_snapshot():
     return snapshot
 
 
+def check_uncertain_event(result, label):
+    assert "quota_exceeded" not in result and "replicaset_create_failed" not in result, label
+    warning = result["insufficient_evidence"]
+    assert any("时效未判定" in line for line in warning["evidence"]), label
+    assert any(r["source"] == "events" and "exceeded quota" in r["observed_value"]
+               for r in warning["evidence_refs"]), label
+
+
 def offline():
     complete = known_ready_snapshot()
     cases = []
@@ -202,8 +210,10 @@ def offline():
                 assert "至少观察到 1 个归属 Pod" in evidence, evidence
             if name == "pod-uid-omitted":
                 assert "至少观察到" not in evidence, evidence
-            if quota:
-                assert "quota_exceeded" in findings(result), result
+            if quota and "-owner-" in name:
+                check_uncertain_event(findings(result), name)
+            elif quota:
+                assert "quota_exceeded" in findings(result), name
             markdown = run_cli(args, markdown=True)
             assert "归属 Pod 总数无法确定" in markdown and reason in markdown, markdown
             assert "[workload_no_pods]" not in markdown and "hard ≥" not in markdown, markdown
@@ -244,6 +254,20 @@ def offline():
     scaled_to_zero = fixture("e01-quota-zero-pods")
     scaled_to_zero["deployment"]["spec"]["replicas"] = 0
     scaled_to_zero.pop("data_status")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "scale-request.json"
+        path.write_text(json.dumps(scaled_to_zero), encoding="utf-8")
+        ids = findings(run_cli(["--snapshot", str(path)]))
+        assert not FORBIDDEN.intersection(ids), ids
+        assert "replicaset_create_failed" in ids and "insufficient_evidence" in ids, ids
+        print("PASS scaled-to-zero-with-outstanding-rejection")
+
+    # A settled scale-down has no outstanding ReplicaFailure. Do not mix
+    # the original two-replica request and rejection into this control.
+    scaled_to_zero["replicasets"][0]["spec"]["replicas"] = 0
+    for obj in (scaled_to_zero["deployment"], scaled_to_zero["replicasets"][0]):
+        obj["status"] = {"replicas": 0, "observedGeneration": obj["metadata"]["generation"]}
+    scaled_to_zero["events"] = []
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "scaled-to-zero.json"
         path.write_text(json.dumps(scaled_to_zero), encoding="utf-8")
@@ -1327,7 +1351,7 @@ def ready_deletions(replay):
 def recovery_cases(replay):
     # The release archive is checked into Git. Replay unchanged kind objects
     # before deriving controls, including the second Deployment in the 1/1 run.
-    archive = ROOT / "eval/results/mooncakes-0.1.23-rollout-evidence.zip"
+    archive = ROOT / "eval/results/mooncakes-0.1.24-rollout-evidence.zip"
     with zipfile.ZipFile(archive) as z:
         for size, prefix in ((3, ""), (1, "fixed-quota-")):
             label = f"recovery-{size}-"
@@ -1353,15 +1377,50 @@ def recovery_cases(replay):
             del partial["deployment"]["status"]["updatedReplicas"]
             replay(label + "unknown", partial, "unknown", ())
 
+            # No loss of recovery evidence can turn a retained event into a cause.
+            uid = done["deployment"]["metadata"]["uid"]
+            index = next(i for i, rs in enumerate(done["replicasets"])
+                         if rs["spec"]["replicas"] and any(ref["uid"] == uid
+                         for ref in rs["metadata"]["ownerReferences"]))
+            for level, fields in (("dep", ("replicas", "readyReplicas", "availableReplicas", "observedGeneration")),
+                                  ("rs", ("replicas", "readyReplicas", "availableReplicas", "observedGeneration"))):
+                for field in fields:
+                    sample = copy.deepcopy(done)
+                    obj = sample["deployment"] if level == "dep" else sample["replicasets"][index]
+                    del obj["status"][field]
+                    replay(label + level + "-" + field, sample, "unknown", ())
+
+            sample = copy.deepcopy(done)
+            for pod in sample["pods"]:
+                pod["status"].pop("conditions", None)
+            replay(label + "pod-ready", sample, "unknown", ())
+
+            # The same loss is replayed as a snapshot status and real HTTP
+            # response. Preserve the active RS on a partial page to keep UID evidence.
+            for source in ("pods", "replicasets"):
+                for state in ("unavailable", "truncated"):
+                    for suffix, base in (("", done), ("-unknown", partial)):
+                        sample = copy.deepcopy(base)
+                        if state == "unavailable":
+                            sample[source] = []
+                            status = {"state": state, "reason": "HTTP 403 Forbidden"}
+                        else:
+                            sample[source] = [] if source == "pods" else [sample[source][index]]
+                            status = {"state": state, "seen": len(sample[source])}
+                        sample["data_status"][source] = status
+                        expected = "unbound" if source == "replicasets" and state == "unavailable" else "unknown"
+                        replay(label + source + "-" + state + suffix, sample, expected, ())
+
             conflict = copy.deepcopy(done)
-            dep_uid = conflict["deployment"]["metadata"]["uid"]
-            active = next(rs for rs in conflict["replicasets"] if rs["spec"]["replicas"]
-                          and any(ref["uid"] == dep_uid for ref in rs["metadata"]["ownerReferences"]))
+            active = conflict["replicasets"][index]
             active["status"]["conditions"] = [{
                 "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
                 "message": "exceeded quota: slots, requested: pods=1, used: pods=5, limited: pods=5",
             }]
             replay(label + "conflict", conflict, "conflict", ())
+            other = copy.deepcopy(conflict)
+            other["replicasets"][index]["status"]["conditions"][0]["message"] = "unsupported field value"
+            replay(label + "changed-cause", other, "changed", ())
 
 
 def check_recovery(label, expected, result, markdown):
@@ -1380,6 +1439,33 @@ def check_recovery(label, expected, result, markdown):
             assert any(r["source"] == "events" and r.get("observed_at")
                        and "exceeded quota" in r["observed_value"] for r in refs), label
             assert any(r["field_path"] == "status.updatedReplicas" for r in refs), label
+    elif expected in ("unknown", "unbound", "changed"):
+        # Preserve the loss and any attributable event. A projection alone
+        # cannot certify either recovery or ongoing failure.
+        warning = result["insufficient_evidence"]
+        assert "[insufficient_evidence]" in markdown, label
+        assert not any(f["layer"] == "root_cause" for f in result.values()), label
+        for rule in ("quota_exceeded", "limitrange_reject", "workload_no_pods"):
+            assert rule not in result and f"[{rule}]" not in markdown, label
+        assert ("replicaset_create_failed" in result) == (expected == "changed"), label
+        if expected != "changed":
+            assert "[replicaset_create_failed]" not in markdown, label
+            assert not any(f["layer"] == "mechanism" for f in result.values()), label
+        refs = warning["evidence_refs"]
+        events = [r for r in refs if r["source"] == "events"]
+        if expected == "unbound":
+            assert not events, label
+        else:
+            assert "时效未判定" in markdown and "exceeded quota" in markdown, label
+            assert any(r.get("observed_at") and "exceeded quota" in r["observed_value"] for r in events), label
+        if "-truncated" in label or "-unavailable" in label:
+            key = "pods" if "-pods-" in label else "replicasets"
+            marker = "truncated" if "-truncated" in label else "403"
+            assert any(r["field_path"] == "data_status." + key and marker in r["observed_value"]
+                       for r in refs), label
+        elif label.endswith("-unknown"):
+            assert "已达到替换目标" in result["rollout_reachable"]["detail"], label
+            assert ("quota_at_capacity" in result) == ("-recovery-1-" in label), label
     elif expected in ("blocked", "plan", "conflict"):
         assert result["quota_exceeded"]["layer"] == "root_cause", label
         assert "replicaset_create_failed" in result, label
@@ -1649,11 +1735,13 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         assert any(r["field_path"] == "spec.replicas" and r["resource_kind"] == "Deployment"
                    and r["observed_value"] == "3" for r in refs), label
     if "-deleting-" in label:
-        quota = result["quota_exceeded"]
-        assert "[quota_exceeded]" in markdown and "workload_no_pods" not in result, label
+        assert "workload_no_pods" not in result, label
         if expected == "positive":
-            assert "hard ≥2" in quota["detail"] and "hard ≥2" in markdown, label
+            assert "hard ≥2" in result["quota_exceeded"]["detail"] and "hard ≥2" in markdown, label
+        elif label.endswith("-direct-zero"):
+            assert "quota_exceeded" in result and "hard ≥" not in markdown, label
         else:
+            check_uncertain_event(result, label)
             assert "hard ≥" not in markdown, label
         if expected == "status.terminatingReplicas" and "-invalid-" not in label:
             refs = result["insufficient_evidence"]["evidence_refs"]
@@ -1666,7 +1754,10 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         else:
             assert "hard ≥" not in markdown, label
     if "-reject-" in label:
-        has_failure = not label.endswith("-00")
+        event_only_gap = label.endswith("-reject-0-01")
+        if event_only_gap:
+            check_uncertain_event(result, label)
+        has_failure = not (label.endswith("-00") or event_only_gap)
         assert ("replicaset_create_failed" in result) == has_failure, label
         assert ("quota_exceeded" in result) == has_failure, label
         if expected == "zero":
@@ -1684,7 +1775,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "hard ≥" not in markdown and "至少观察到" in markdown, label
     if "-terminal-" in label or "-readiness-" in label:
         assert "workload_no_pods" not in result and "[workload_no_pods]" not in markdown, label
-        if "-e02-" in label:
+        if "-e02-" in label and "-no-status" in label:
+            check_uncertain_event(result, label)
+        elif "-e02-" in label:
             quota = result["quota_exceeded"]
             if expected == "positive":
                 assert "hard ≥2" in quota["detail"] and "hard ≥2" in markdown, label
@@ -1744,7 +1837,8 @@ def api_pages():
                 return
             assert parse_qs(url.query) == {"limit": ["1000"]}, url
             if key in self.server.pages:
-                self.send_json(self.server.pages[key])
+                page = self.server.pages[key]
+                self.send_json(page, status=page.get("code", 200))
                 return
             keys = {"resourcequotas": "quotas", "limitranges": "limit_ranges"}
             self.send_json({"metadata": {}, "items": snapshot[keys.get(key, key)]})
@@ -1790,7 +1884,10 @@ def api_pages():
                     status = snapshot.get("data_status", {}).get(source, {})
                     state = status.get("state") if isinstance(status, dict) else status
                     meta = {"continue": "next"} if state == "truncated" else {}
-                    server.pages[source] = {"metadata": meta, "items": snapshot[source]}
+                    if state == "unavailable":
+                        server.pages[source] = {"kind": "Status", "code": 403, "reason": "Forbidden"}
+                    else:
+                        server.pages[source] = {"metadata": meta, "items": snapshot[source]}
                 cli = ["--deployment", snapshot["ns"], snapshot["target_name"]]
                 server.record = {}
                 return check_combination("api-" + name, snapshot, expected, cli, env,
