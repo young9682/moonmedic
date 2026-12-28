@@ -1602,6 +1602,61 @@ def check_condition(label, expected, result, markdown):
         check_discarded(result, markdown, label, "deployment" if expected.startswith("dep-") else "replicaset")
 
 
+def revision_cases(replay):
+    # Keep the entire blocked RS list, including the old RS that still serves
+    # all replicas. Aggregate counts alone cannot distinguish these two reads.
+    with zipfile.ZipFile(ROOT / "eval/results/mooncakes-0.1.28-rollout-evidence.zip") as archive:
+        for size, prefix in ((1, "fixed-quota-"), (3, "")):
+            blocked = json.loads(archive.read(prefix + "blocked.json"))
+            done = json.loads(archive.read(prefix + "recovered.json"))
+            assert done["deployment"]["status"]["updatedReplicas"] == size
+            assert blocked["deployment"]["metadata"]["uid"] == done["deployment"]["metadata"]["uid"]
+            for mode in ("mixed", "done", "blocked"):
+                losses = ("base", "annotation") if mode == "blocked" else ("base", "annotation", "updated", "both")
+                for events in ("events", "none"):
+                    for pods in ("full", "denied", "page"):
+                        for loss in losses:
+                            case = copy.deepcopy(blocked if mode == "blocked" else done)
+                            if mode == "mixed":
+                                case["replicasets"] = copy.deepcopy(blocked["replicasets"])
+                            dep = case["deployment"]
+                            if loss in ("annotation", "both"):
+                                del dep["spec"]["template"]["metadata"]["annotations"]["test-revision"]
+                            if loss in ("updated", "both"):
+                                del dep["status"]["updatedReplicas"]
+                            status = case.setdefault("data_status", {})
+                            if events == "none":
+                                case["events"] = []
+                                status["events"] = "empty"
+                            if pods != "full":
+                                case["pods"] = []
+                                status["pods"] = ({"state": "unavailable", "reason": "HTTP 403 Forbidden"}
+                                                  if pods == "denied" else {"state": "truncated", "seen": 0})
+                            key = f"rollmix-{size}-{mode}-{events}-{pods}-{loss}"
+                            replay(key, case, (mode, events, pods, loss), ())
+
+
+def check_revision(label, expected, result, markdown):
+    mode, events, pods, loss = expected
+    assert "workload_no_pods" not in result, label
+    if pods != "full":
+        assert ("403" if pods == "denied" else "truncated") in markdown, label
+        assert "insufficient_evidence" in result and "hard ≥" not in markdown, label
+    history = mode == "done" and (events, pods, loss) == ("events", "full", "base")
+    assert ("historical_failed_create" in result) == history, label
+    assert ("[historical_failed_create]" in markdown) == history, label
+    if mode == "blocked" and loss == "base":
+        assert result["quota_exceeded"]["layer"] == "root_cause", label
+        assert "replicaset_create_failed" in result and "[quota_exceeded]" in markdown, label
+        if pods == "full":
+            assert "rollout_blocked" in result, label
+    else:
+        assert not any(f["layer"] in ("root_cause", "mechanism") for f in result.values()), label
+        assert "hard ≥" not in markdown and "[quota_exceeded]" not in markdown, label
+        if mode != "done":
+            check_discarded(result, markdown, label)
+
+
 def monotone_cases(replay):
     """Compare evidence deletions with an intact parent, never just a case count."""
     def variants(name, seed, index, expected):
@@ -1841,6 +1896,7 @@ def check_recovery(label, expected, result, markdown):
 
 
 def run_combinations(replay):
+    revision_cases(replay)
     monotone_cases(replay)
     condition_cases(replay)
     cause_cases(replay)
@@ -1962,7 +2018,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-mono-" in label:
+    if "-rollmix-" in label:
+        check_revision(label, expected, result, markdown)
+    elif "-mono-" in label:
         check_monotone(label, expected, result, markdown)
     elif "-guard-" in label:
         check_condition(label, expected, result, markdown)
