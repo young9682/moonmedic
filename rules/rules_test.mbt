@@ -533,6 +533,41 @@ test "availability and rollout clamp and round the same budget" {
 }
 
 ///|
+test "current creation denial corroborates only full payloads on retries" {
+  let condition : @rules.ConditionFact = {
+    type_: "ReplicaFailure",
+    status: "True",
+    reason: "FailedCreate",
+    message: "pods \"web-new\" is forbidden: policy denied",
+  }
+  let retry = event(
+    "FailedCreate",
+    "Error creating: pods \"web-old\" is forbidden: policy denied",
+    kind="ReplicaSet",
+  )
+  assert_true(condition.corroborates_creation(retry))
+  assert_false(
+    condition.corroborates_creation({
+      ..retry,
+      message: "unrelated policy denied",
+    }),
+  )
+  assert_false(
+    condition.corroborates_creation({
+      ..retry,
+      message: "prefix " + condition.message,
+    }),
+  )
+  assert_false(
+    condition.corroborates_creation({ ..retry, reason: "FailedScheduling", }),
+  )
+  let inactive = { ..condition, status: "False", }
+  assert_false(inactive.corroborates_creation(retry))
+  let empty = { ..condition, message: "", }
+  assert_false(empty.corroborates_creation({ ..retry, message: "", }))
+}
+
+///|
 test "quota scenario: missing Pod is explained by quota + FailedCreate" {
   let events = [
     event(
