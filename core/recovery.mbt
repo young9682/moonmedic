@@ -85,13 +85,8 @@ fn recovered_revision(
 
 ///|
 /// Counts from the API and the Pod list can come from different reconciliations.
-/// A missing list cannot by itself invalidate an independently current rejection.
-fn condition_gap(
-  raw : Json,
-  active : Int32,
-  ready : Int32,
-  deployment : Bool,
-) -> String? {
+/// Check the reporting controller's identity in time and its observed lower bounds.
+fn condition_gap(raw : Json, active : Int32, ready : Int32) -> String? {
   let meta = field(raw, "metadata")
   let generation = field(meta, "generation")
   guard generation is Number(g, ..) &&
@@ -111,10 +106,84 @@ fn condition_gap(
       return Some("status.\{key} 小于已核实的 Pod 数 \{lower} 或无效")
     }
   }
-  // Healthy old Pods alone do not rule out a blocked surge.
-  if ready >= desired &&
-    (!deployment || status_count(raw, "updatedReplicas") >= desired) {
-    return Some("已有足量就绪副本，无法确认仍需创建")
+  None
+}
+
+///|
+/// Reconcile independent controller counts before using a creation failure.
+/// Do not infer a zero from an omitted counter. Kubernetes can omit a zero
+/// Deployment total on first creation. Accept independent proof of zero
+/// or explicit unavailability with a zero RS sum in that case.
+fn creation_context_gap(
+  dep : Json,
+  sets : Array[Json],
+  verified_zero : Bool,
+) -> String? {
+  let mut sum = 0L
+  for rs in sets {
+    let total = count(field(field(rs, "status"), "replicas"))
+    if total < 0 {
+      return Some(
+        "缺少有效的 RS status.replicas，无法核实创建缺口",
+      )
+    }
+    sum += total.to_int64()
+  }
+  let status = field(dep, "status")
+  let reported = field(status, "replicas")
+  if status is Object(fields) && !fields.contains("replicas") {
+    if sum != 0L ||
+      (!verified_zero && status_count(dep, "unavailableReplicas") <= 0) {
+      return Some(
+        "Deployment 活动副本总数缺失，创建缺口无法交叉核实",
+      )
+    }
+  } else if count(reported).to_int64() != sum {
+    return Some("Deployment 活动副本数与归属 RS 合计不一致")
+  }
+  for key in ["readyReplicas", "availableReplicas", "updatedReplicas"] {
+    let n = status_count(dep, key)
+    if n < 0 || n.to_int64() > sum {
+      return Some("Deployment status.\{key} 与归属 RS 合计冲突")
+    }
+  }
+  None
+}
+
+///|
+/// The RS controller creates Pods to fill an active-count deficit. Readiness
+/// is a separate question. A Pod list can veto a deficit, never establish it.
+fn creation_gap(
+  raw : Json,
+  obs : @rules.ReplicaObservation,
+  dep : Json,
+  shared_gap : String?,
+) -> String? {
+  if shared_gap is Some(_) {
+    return shared_gap
+  }
+  if condition_gap(raw, obs.active, obs.ready) is Some(reason) {
+    return Some(reason)
+  }
+  let total = count(field(field(raw, "status"), "replicas"))
+  let desired = count(field(field(raw, "spec"), "replicas"))
+  if total >= desired {
+    return Some(
+      "活动副本已达到 RS 目标，未就绪不代表仍需创建",
+    )
+  }
+  for key in ["readyReplicas", "availableReplicas", "fullyLabeledReplicas"] {
+    let n = status_count(raw, key)
+    if n < 0 || n > total {
+      return Some("RS status.\{key} 与活动副本数冲突")
+    }
+  }
+  // Old Pods can serve the entire workload during a blocked surge. Only
+  // compare the updated count with the matching revision.
+  if template(dep) is Some(target) &&
+    template(raw) == Some(target) &&
+    status_count(dep, "updatedReplicas") > total {
+    return Some("Deployment 新版副本数超过当前 RS 活动副本数")
   }
   None
 }
@@ -143,22 +212,33 @@ fn scope_conditions(
       by_name[name] = if by_name.contains(name) { Json::null() } else { raw }
     }
   }
+  let dep = snapshot.deployment.unwrap_or(Json::null())
+  let shared_gap = creation_context_gap(
+    dep,
+    sets,
+    facts.pod_observation() is Zero,
+  )
+  let mut needs_creation = false
   let replicasets = facts.replicasets.map(fn(rs) {
     let raw = by_name.get(rs.name).unwrap_or(Json::null())
     let reason = if @rules.object_uid(raw) is Some(uid) &&
       observed.get(uid) is Some(obs) {
-      condition_gap(raw, obs.active, obs.ready, false)
+      creation_gap(raw, obs, dep, shared_gap)
     } else {
       Some("无法确认控制器身份")
+    }
+    if reason is None {
+      needs_creation = true
     }
     let conditions = rs.conditions.filter(fn(c) {
       keep_failure(c, reason, "ReplicaSet", rs.name, lines, refs)
     })
     { ..rs, conditions, }
   })
-  let reason = match snapshot.deployment {
-    Some(dep) => condition_gap(dep, active, ready, true)
-    None => Some("缺少 Deployment")
+  let reason = if !needs_creation {
+    Some("没有可核实的 RS 创建缺口")
+  } else {
+    condition_gap(dep, active, ready)
   }
   let conditions = facts.conditions.filter(fn(c) {
     // Deployment can mirror a failing RS. A copied rejection cannot

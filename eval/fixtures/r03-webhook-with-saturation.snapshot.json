@@ -10,6 +10,9 @@
     },
     "spec": {
       "replicas": 2
+    },
+    "status": {
+      "unavailableReplicas": 2
     }
   },
   "replicasets": [
@@ -33,6 +36,7 @@
       },
       "status": {
         "observedGeneration": 1,
+        "replicas": 0,
         "conditions": [
           {
             "type": "ReplicaFailure",
