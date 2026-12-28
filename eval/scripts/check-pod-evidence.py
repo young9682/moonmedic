@@ -1602,7 +1602,7 @@ def check_condition(label, expected, result, markdown):
         check_discarded(result, markdown, label, "deployment" if expected.startswith("dep-") else "replicaset")
 
 
-def revision_cases(replay):
+def rollmix_cases(replay):
     # Keep the entire blocked RS list, including the old RS that still serves
     # all replicas. Aggregate counts alone cannot distinguish these two reads.
     with zipfile.ZipFile(ROOT / "eval/results/mooncakes-0.1.28-rollout-evidence.zip") as archive:
@@ -1896,7 +1896,7 @@ def check_recovery(label, expected, result, markdown):
 
 
 def run_combinations(replay):
-    revision_cases(replay)
+    rollmix_cases(replay)
     monotone_cases(replay)
     condition_cases(replay)
     cause_cases(replay)
