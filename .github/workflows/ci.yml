@@ -95,6 +95,7 @@ jobs:
           python -X utf8 eval/scripts/check-pod-evidence.py | tee "$checks"
           for entry in offline api; do
             test "$(grep -E "^PASS $entry-readygrid-[01]{9}$" < <(tr -d '\r' < "$checks") | sort -u | wc -l)" -eq 512
+            test "$(grep -c "^PASS $entry-guard-" "$checks")" -eq 148
             test "$(grep -c "^PASS $entry-cause-" "$checks")" -eq 60
             test "$(grep -c "^PASS $entry-recovery-" "$checks")" -eq 48
             test "$(grep -c "^PASS $entry-eventuid-" "$checks")" -eq 18
@@ -111,6 +112,10 @@ jobs:
               occupancy-rs-zero occupancy-rs-partial occupancy-both-zero occupancy-both-partial identity-zero-replicaset-namespace \
               identity-partial-replicaset-namespace identity-partial-pod-namespace \
               deleting-confirmed-{deployment,rs,both} reject-{0,1}-01 \
+              guard-mixed-{1,3}-{object,status,cleared}-{events,none} \
+              guard-r0{1,2,3,4} guard-dep-{current,stale,missing}-{events,none} \
+              guard-rs-{0,1,2}-{current,stale,missing,zero,terminating,unknown}-{events,none} \
+              guard-old-{0,1,2}-{webhook,webfull,quota}-{base,first,last,clean,noevent}-{events,none} \
               cause-{0,1,2}-{clear,full,webhook,limit,quota}-{base,old,first,last} \
               recovery-{1,3}-{blocked,done,clean,plan,unknown,conflict,changed-cause,pod-ready} \
               recovery-{1,3}-{dep,rs}-{replicas,readyReplicas,availableReplicas,observedGeneration} \
