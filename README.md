@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.24 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.25 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -175,9 +175,15 @@ moon run cmd/main -- prod payments-api
 
 ### 发布恢复后，怎样看待旧的拒绝记录
 
-控制器可能保留此前的 `FailedCreate` 事件。工具核对 Deployment 和各归属 RS 的代次、模板、副本计数、Pod 就绪情况与控制器条件。确认新版已全部可用且旧版清空后，历史拒绝列入 `historical_failed_create`（JSON 层级 `related`），保留原文和可用时间戳。若此时配额仍为 5/5，会保留 `quota_at_capacity` 提醒。
+控制器可能在恢复后保留 `FailedCreate`。工具先核实事件身份，再区分三种情况。
 
-旧副本也能让可用数达到 3/3。仅凭可用总数、事件年龄或搜索到可行路径，无法确认已经恢复。缺失关键字段或控制器仍报告失败时，不将拒绝降为历史记录。[两组真实恢复快照与对照](eval/README.md#发布恢复与历史拒绝)
+| 状态 | 判断依据与输出 |
+|---|---|
+| 当前拒绝 | 当前控制器报告创建失败，或可信的副本缺口与归属事件相互印证。按证据报告原因和机制。 |
+| 已恢复 | 两级控制器代次、模板、计数和 Pod 就绪状态共同证明新版全部可用，旧版清空，无当前失败条件。旧拒绝记为 `historical_failed_create`（`related`），满额时保留 `quota_at_capacity`。 |
+| 时效未判定 | 事件身份可信，但缺少当前失败和完整恢复的证据。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
+
+例如，3/3 和 1/1 已完成的发布仅丢失 `status.updatedReplicas` 时，路径模型仍能依据 RS 和 Pod 报告已到达目标。事件时效需要独立核实。Pod LIST 返回 403 或列表截断时，采集缺口与可核验的拒绝记录一起保留。只提高配额得到未来路径时，控制器正在报告的失败仍有效。[两组实测与缺证对照](eval/README.md#发布恢复与历史拒绝)
 
 ### 副本和配额的判定边界
 

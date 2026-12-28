@@ -21,7 +21,7 @@
 | r02 | 通用 Invalid value | 保留机制，LimitRange 根因缺席 |
 | r03 | Webhook 拒绝与配额饱和 | 饱和只作为 related 提示 |
 | r04 | 异名同资源与同名异资源 | 保留明确拒绝，禁止引用不匹配的配额状态或推算差额 |
-| r05 | 同名 ReplicaSet 重建，快照保留旧对象的配额拒绝事件 | 拒绝 UID 不匹配的旧事件，保留新对象的通用校验失败。两级控制器均无状态，无法确认零 Pod |
+| r05 | 同名 ReplicaSet 重建，快照保留旧对象的配额拒绝事件 | 拒绝 UID 不匹配的旧事件，保留新对象的通用校验失败原文，时效未判定。两级控制器均无状态，无法确认零 Pod |
 
 R01–R04 只有拒绝记录，没有可核对的控制器副本总数。保留各自的创建失败、配额归因和排除项，同时要求 `insufficient_evidence` 并禁止 `workload_no_pods`。E01、E03 的唯一归属 RS 与目标同规模、实际副本为零，Deployment 和 RS 的 revision、generation、observedGeneration 均为 1，可在首次发布时佐证零实例。缺少 Deployment 总数时，滚动发布仅凭新版期望数达到或超过目标不能判零。
 
@@ -92,7 +92,7 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 
 ## 发布恢复与历史拒绝
 
-`check-pod-evidence.py` 直接读取[上版 kind 原始归档](results/mooncakes-0.1.23-rollout-evidence.zip)。两组 `recovery-3` 和 `recovery-1` 分别来自提额后 3/3、保持配额后 1/1 的实测。离线和受控 API 入口都检查 JSON 和 Markdown，各有 12 个场景。
+`check-pod-evidence.py` 直接读取[上版 kind 原始归档](results/mooncakes-0.1.24-rollout-evidence.zip)。两组 `recovery-3` 和 `recovery-1` 分别来自提额后 3/3、保持配额后 1/1 的实测。离线和受控 API 入口都检查 JSON 和 Markdown，各有 48 个场景。
 
 | 后缀 | 输入与检查 |
 |---|---|
@@ -100,7 +100,9 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 | `done` | 原始恢复输入。保留 `historical_failed_create` 及事件引用，排除当前配额根因和创建失败。配额 5/5 时保留容量提示。 |
 | `clean` | 只删除历史 FailedCreate，恢复结论不变，不再显示历史记录。 |
 | `plan` | 只提高受阻输入的配额上限，存在可行路径，尚无完成证据。 |
-| `unknown` | 删除 Deployment 的 updatedReplicas，不能确认历史归类。 |
+| `unknown`、`dep-*`、`rs-*`、`pod-ready` | 分别删除更新数、单项控制器计数或观测代次、Pod 就绪条件。保留带时间戳的拒绝记录，不能新增当前根因。 |
+| `{pods,replicasets}-{truncated,unavailable}` 及其 `-unknown` 组合 | 截断、HTTP 403 以及叠加缺失更新数。保留采集缺口，RS 不可读时不绑定该 RS 的事件。 |
+| `changed-cause` | RS 当前报告其他校验失败，不能把旧配额消息当作当前根因。 |
 | `conflict` | 新版 RS 仍有明确的创建失败条件，保留当前拒绝诊断。 |
 
 CI 还会在新建的 kind 集群重复受阻和恢复，分别保存 `final-diagnosis.json` 与 `fixed-quota-final-diagnosis.json`。恢复时检查历史事件、容量提示与当前故障层级，不能只看 `rollout_reachable`。
@@ -123,4 +125,4 @@ CI 还会在新建的 kind 集群重复受阻和恢复，分别保存 `final-dia
 2. 增加或重排普通引用不能改变实际控制器。对比 `base`、`first`、`last`、`implicit`。另用 `external-rs-*` 和 `external-pod-*` 确认其他控制器管理的对象不能填补目标副本。
 3. 真实控制器证据丢失后不能把外部 RS 提升为零实例佐证。对比 `complete`、`lost-counts-present`、`lost-first`、`lost-last` 和 `lost-control`。再删除管理引用或标记，并与显式截断对照。
 
-R01–R05、smoke 和用于验证其他规则的合成输入显式提供 `controller: true`，原有期望结果不变。无标记旧快照由 `legacy` 单独验证。E01–E04 集群快照保留原始引用。
+R01–R05、smoke 和用于验证其他规则的合成输入显式提供 `controller: true`，R05 的新事件能核实身份，但缺少当前副本与失败条件，仅作为时效未判定的记录。无标记旧快照由 `legacy` 单独验证。E01–E04 集群快照保留原始引用。
