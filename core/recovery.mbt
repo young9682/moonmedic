@@ -150,20 +150,23 @@ fn creation_context_gap(
     }
   }
   let desired = count(field(field(dep, "spec"), "replicas"))
-  guard revision is Some(new_rs) else {
-    // Legacy single-RS snapshots can establish an aggregate shortfall
-    // without claiming to identify a rollout or a completed revision.
-    if sets.length() == 1 &&
+  let actual = match revision {
+    Some(new_rs) => count(field(field(new_rs, "status"), "replicas"))
+    // A sole RS can establish its own deficit without proving a rollout.
+    // Retain the independent count check even when the revision is unknown.
+    None if sets.length() == 1 &&
       sum < desired.to_int64() &&
-      field(field(dep, "spec"), "template") == Json::null() &&
-      field(field(sets[0], "spec"), "template") == Json::null() {
-      return None
-    }
-    return Some(
-      "无法唯一确认新版 ReplicaSet，不能核实创建失败",
-    )
+      (match template(dep) {
+        Some(target) => template(sets[0]) == Some(target)
+        None =>
+          field(field(dep, "spec"), "template") == Json::null() &&
+          field(field(sets[0], "spec"), "template") == Json::null()
+      }) => sum.to_int()
+    None =>
+      return Some(
+        "无法唯一确认新版 ReplicaSet，不能核实创建失败",
+      )
   }
-  let actual = count(field(field(new_rs, "status"), "replicas"))
   match field(status, "updatedReplicas") {
     Null =>
       // A blocked surge can have zero updated replicas (omitted by the API)
