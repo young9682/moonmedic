@@ -1353,6 +1353,28 @@ def ready_deletions(replay):
         replay(f"readygrid-{mask:09b}", sample, "gap", ())
 
 
+def check_discarded(result, markdown, label, source="replicaset"):
+    record = result["insufficient_evidence"]
+    assert "时效未判定" in markdown and "[insufficient_evidence]" in markdown, label
+    assert any(r["source"] == source and r["field_path"] == "status.conditions[ReplicaFailure].message"
+               and r["observed_value"] in markdown for r in record["evidence_refs"]), label
+    for key in ("quota_exceeded", "limitrange_reject", "replicaset_create_failed"):
+        assert key not in result and f"[{key}]" not in markdown, label
+    assert "hard ≥" not in markdown, label
+
+
+def check_generation_cause(case, result, markdown, label):
+    # Single-RS controls: deleting the Deployment generation alone must
+    # not erase an independently current RS rejection.
+    rs = case["replicasets"][0]
+    generation = rs["metadata"].get("generation")
+    if generation and generation == rs["status"].get("observedGeneration"):
+        assert "quota_exceeded" in result and "replicaset_create_failed" in result, label
+        assert "[quota_exceeded]" in markdown, label
+    else:
+        check_discarded(result, markdown, label)
+
+
 def cause_cases(replay):
     """Vary current conditions and event history independently on the same RS."""
     for live in (0, 1, 2):
@@ -1412,9 +1434,13 @@ def check_cause(label, expected, result, markdown):
     roots = {key: (f["detail"], f["confidence"]) for key, f in result.items()
              if f["layer"] == "root_cause"}
     wanted = {"quota": "quota_exceeded", "limit": "limitrange_reject"}.get(cause)
+    if live == 2:
+        wanted = None
+        if cause in ("webhook", "quota", "limit"):
+            check_discarded(result, markdown, label)
     assert set(roots) == ({wanted} if wanted else set()), (label, roots)
     assert ("workload_no_pods" in result) == (live == 0), label
-    assert ("replicaset_create_failed" in result) == (cause in ("quota", "limit", "webhook")), label
+    assert ("replicaset_create_failed" in result) == (live < 2 and cause in ("quota", "limit", "webhook")), label
     assert ("hard ≥" in markdown) == (cause == "quota" and live < 2), label
     if cause == "quota" and live < 2:
         assert f"hard ≥{4 - live}" in roots[wanted][0], label
@@ -1437,6 +1463,139 @@ def check_cause(label, expected, result, markdown):
         assert any('pods "old-quota"' in r["observed_value"] for r in record["evidence_refs"]), label
         if not recovered:
             assert "时效未判定" in markdown, label
+
+
+def condition_cases(replay):
+    """Four invariants: currency, retirement, observation agreement and history independence."""
+    def emit(key, case, expected, with_events):
+        if not with_events:
+            case["events"] = []
+            case.setdefault("data_status", {})["events"] = "empty"
+        replay(f"guard-{key}-{'events' if with_events else 'none'}", case, expected, ())
+
+    # Keep real object UIDs. An entire old RS can have internally consistent
+    # generations but disagree with the Pods from the recovered observation.
+    with zipfile.ZipFile(ROOT / "eval/results/mooncakes-0.1.26-rollout-evidence.zip") as archive:
+        for size, prefix in ((1, "fixed-quota-"), (3, "")):
+            before = json.loads(archive.read(prefix + "blocked.json"))
+            after = json.loads(archive.read(prefix + "recovered.json"))
+            failed = next(r for r in before["replicasets"] if r["status"].get("conditions"))
+            index = next(i for i, r in enumerate(after["replicasets"])
+                         if r["metadata"]["uid"] == failed["metadata"]["uid"])
+            assert after["deployment"]["status"]["availableReplicas"] == size
+            for change in ("object", "status", "cleared"):
+                for events in (False, True):
+                    case = copy.deepcopy(after)
+                    if change == "status":
+                        case["replicasets"][index]["status"] = copy.deepcopy(failed["status"])
+                    else:
+                        case["replicasets"][index] = copy.deepcopy(failed)
+                    if change == "cleared":
+                        del case["replicasets"][index]["status"]["conditions"]
+                    emit(f"mixed-{size}-{change}", case, change, events)
+
+    for name in ("r01-quota-missing-resources", "r02-generic-validation",
+                 "r03-webhook-with-saturation", "r04-unmatched-quota"):
+        case = fixture(name)
+        case.setdefault("limit_ranges", [])
+        rs = case["replicasets"][0]
+        del rs["metadata"]["generation"], rs["status"]["observedGeneration"]
+        replay("guard-" + name[:3], case, "missing", ())
+
+    # Reuse the same live counts and denial texts as the event-only matrix.
+    seeds = {}
+    def collect(name, case, expected, parents):
+        live, cause, order, _ = expected
+        if order == "base":
+            seeds[live, cause] = case
+    cause_cases(collect)
+    for events in (False, True):
+        for state in ("current", "stale", "missing"):
+            case = copy.deepcopy(seeds[1, "quota"])
+            case["replicasets"][0]["status"]["conditions"] = []
+            dep = case["deployment"]
+            case["events"][0]["involvedObject"].update(
+                kind="Deployment", uid=dep["metadata"]["uid"], name=dep["metadata"]["name"])
+            if state == "stale":
+                dep["metadata"]["generation"] += 1
+            if state == "missing":
+                del dep["status"]["observedGeneration"]
+            emit("dep-" + state, case, "dep-" + state, events)
+        for live in (0, 1, 2):
+            for state in ("current", "stale", "missing", "zero", "terminating", "unknown"):
+                case = copy.deepcopy(seeds[live, "quota"])
+                rs = case["replicasets"][0]
+                if state == "stale":
+                    rs["metadata"]["generation"] += 1
+                elif state == "missing":
+                    del rs["metadata"]["generation"], rs["status"]["observedGeneration"]
+                elif state == "zero":
+                    rs["spec"]["replicas"] = 0
+                elif state == "terminating":
+                    rs["metadata"]["deletionTimestamp"] = "2026-11-17T16:15:00Z"
+                elif state == "unknown":
+                    del rs["spec"]["replicas"]
+                expected = "quota" if state == "current" and live < 2 else "discard"
+                emit(f"rs-{live}-{state}", case, expected, events)
+
+            for cause in ("webhook", "webfull", "quota"):
+                baseline = []
+                for order in ("base", "first", "last", "clean", "noevent"):
+                    case = copy.deepcopy(seeds[live, "webhook" if cause == "webfull" else cause])
+                    if cause == "webfull":
+                        case["quotas"] = copy.deepcopy(seeds[live, "quota"]["quotas"])
+                    # The stale cause differs from the active one in both directions.
+                    other = seeds[live, "limit" if cause == "quota" else "quota"]
+                    old = copy.deepcopy(other["replicasets"][0])
+                    old["metadata"].update(name="retired", uid="retired")
+                    old["spec"]["replicas"] = 0
+                    old["spec"]["template"]["spec"]["containers"][0]["image"] = "old:v1"
+                    old["status"].update(replicas=0, readyReplicas=0, availableReplicas=0,
+                                         fullyLabeledReplicas=0)
+                    event = copy.deepcopy(other["events"][0])
+                    event["involvedObject"].update(name="retired", uid="retired")
+                    event["metadata"].update(name="retired-event", uid="retired-event")
+                    if order != "base":
+                        if order == "clean":
+                            old["status"]["conditions"] = []
+                        case["replicasets"].insert(0 if order == "first" else 1, old)
+                        if order != "noevent":
+                            case["events"].insert(0 if order == "first" else 1, event)
+                    emit(f"old-{live}-{cause}-{order}", case, (live, cause, order, baseline), events)
+
+
+def check_condition(label, expected, result, markdown):
+    roots = {k: (f["detail"], f["confidence"]) for k, f in result.items()
+             if f["layer"] in ("root_cause", "mechanism")}
+    if isinstance(expected, tuple):
+        live, cause, order, baseline = expected
+        if order == "base":
+            baseline.append(roots)
+        else:
+            assert roots == baseline[0], (label, roots, baseline)
+        assert ("quota_exceeded" in roots) == (cause == "quota" and live < 2), label
+        assert ("replicaset_create_failed" in result) == (live < 2), label
+        assert "limitrange_reject" not in result, label
+        if cause == "webfull":
+            assert "quota_at_capacity" in result and "[quota_exceeded]" not in markdown, label
+        assert ("hard ≥" in markdown) == (cause == "quota" and live < 2), label
+        if order in ("first", "last", "noevent"):
+            refs = result["insufficient_evidence"]["evidence_refs"]
+            assert any(r["source"] == "replicaset" and r["object_name"] == "retired" for r in refs), label
+        return
+    if expected == "quota":
+        assert "quota_exceeded" in roots and "replicaset_create_failed" in roots, label
+        assert ("hard ≥4" if "-rs-0-" in label else "hard ≥3") in markdown, label
+        return
+    if expected == "dep-current":
+        assert "deployment_stalled" in result, label
+        assert ("quota_exceeded" in roots) == label.endswith("-events"), label
+        return
+    assert not roots and "hard ≥" not in markdown, (label, roots)
+    if "-mixed-" in label:
+        assert "workload_no_pods" not in result and "historical_failed_create" not in result, label
+    if expected != "cleared":
+        check_discarded(result, markdown, label, "deployment" if expected.startswith("dep-") else "replicaset")
 
 
 def recovery_cases(replay):
@@ -1530,7 +1689,7 @@ def check_recovery(label, expected, result, markdown):
             assert any(r["source"] == "events" and r.get("observed_at")
                        and "exceeded quota" in r["observed_value"] for r in refs), label
             assert any(r["field_path"] == "status.updatedReplicas" for r in refs), label
-    elif expected in ("unknown", "unbound", "changed"):
+    elif expected in ("unknown", "unbound", "changed", "conflict"):
         # Preserve the loss and any attributable event. A projection alone
         # cannot certify either recovery or ongoing failure.
         warning = result["insufficient_evidence"]
@@ -1538,10 +1697,10 @@ def check_recovery(label, expected, result, markdown):
         assert not any(f["layer"] == "root_cause" for f in result.values()), label
         for rule in ("quota_exceeded", "limitrange_reject", "workload_no_pods"):
             assert rule not in result and f"[{rule}]" not in markdown, label
-        assert ("replicaset_create_failed" in result) == (expected == "changed"), label
-        if expected != "changed":
-            assert "[replicaset_create_failed]" not in markdown, label
-            assert not any(f["layer"] == "mechanism" for f in result.values()), label
+        assert "replicaset_create_failed" not in result and "[replicaset_create_failed]" not in markdown, label
+        assert not any(f["layer"] == "mechanism" for f in result.values()), label
+        if expected in ("changed", "conflict"):
+            check_discarded(result, markdown, label)
         refs = warning["evidence_refs"]
         events = [r for r in refs if r["source"] == "events"]
         if expected == "unbound":
@@ -1557,7 +1716,7 @@ def check_recovery(label, expected, result, markdown):
         elif label.endswith("-unknown"):
             assert "已达到替换目标" in result["rollout_reachable"]["detail"], label
             assert ("quota_at_capacity" in result) == ("-recovery-1-" in label), label
-    elif expected in ("blocked", "plan", "conflict"):
+    elif expected in ("blocked", "plan"):
         assert result["quota_exceeded"]["layer"] == "root_cause", label
         assert "replicaset_create_failed" in result, label
         if expected == "blocked":
@@ -1567,6 +1726,7 @@ def check_recovery(label, expected, result, markdown):
 
 
 def run_combinations(replay):
+    condition_cases(replay)
     cause_cases(replay)
     recovery_cases(replay)
     event_cases(replay)
@@ -1668,7 +1828,8 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
                 assert "存在作用域" in evidence and "低于已观察到" not in evidence, label
             assert ("归属 Pod 总数无法确定" in evidence) == (not label.endswith("-full")), label
     if "-deficit-" in label:
-        assert not zero and "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        assert not zero, label
+        check_generation_cause(case, result, markdown, label)
         assert precise == (expected == "positive"), label
         if precise:
             quota = result["quota_exceeded"]
@@ -1680,12 +1841,14 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "至少观察到" in markdown, label
     if "-erase-" in label:
         if "-first-" in label or "-quota-" in label:
-            assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+            check_generation_cause(case, result, markdown, label)
         if "-truncated-" in label:
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-cause-" in label:
+    if "-guard-" in label:
+        check_condition(label, expected, result, markdown)
+    elif "-cause-" in label:
         check_cause(label, expected, result, markdown)
     elif "-recovery-" in label:
         check_recovery(label, expected, result, markdown)
@@ -1824,14 +1987,14 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         if "-truncated-" in label:
             assert "truncated" in markdown, label
         if "-generation-quota-" in label:
-            assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+            check_generation_cause(case, result, markdown, label)
     if expected == "旧 ReplicaSet 漏采":
         assert "hard ≥" not in markdown, label
         refs = result["insufficient_evidence"]["evidence_refs"]
         assert any(r["resource_kind"] == "ReplicaSet" and r["field_path"] == "status.replicas"
                    and r["observed_value"] == "0" for r in refs), label
     if "-revision-" in label and "-revision-live-" not in label and case["events"]:
-        assert "quota_exceeded" in result and "[quota_exceeded]" in markdown, label
+        check_generation_cause(case, result, markdown, label)
     if "-coverage-" in label and expected == "未覆盖":
         refs = result["insufficient_evidence"]["evidence_refs"]
         assert any(r["field_path"] == "spec.replicas" and r["resource_kind"] == "Deployment"
@@ -1850,7 +2013,7 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert any(r["field_path"] == expected and r["observed_value"] in ("1", "2")
                        for r in refs), label
     if "-loss-" in label:
-        assert "quota_exceeded" in result and "replicaset_create_failed" in result, label
+        check_generation_cause(case, result, markdown, label)
         if expected == "positive":
             assert "hard ≥2" in result["quota_exceeded"]["detail"], label
         else:
