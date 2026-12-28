@@ -16,11 +16,7 @@ fn rejection_state(
   if recovered is Some(_) {
     return Recovered
   }
-  let deficit = match facts.pod_observation() {
-    Zero => facts.desired > 0
-    Positive(_) => facts.non_terminal_pod_count < facts.desired
-    Unknown(_) => false
-  }
+  // A replica deficit establishes a symptom, never the cause of a retry.
   let mut conditions = facts.conditions
   if event.kind == "ReplicaSet" {
     guard facts.replicasets.search_by(fn(rs) { rs.name == event.name })
@@ -33,20 +29,7 @@ fn rejection_state(
       return Indeterminate
     }
   }
-  for c in conditions {
-    if c.type_ == "ReplicaFailure" &&
-      c.status == "True" &&
-      c.reason == "FailedCreate" {
-      // A controller may now be reporting a different admission error.
-      // Without a verified deficit only the matching message is current.
-      if deficit ||
-        (!c.message.is_empty() && event.message.has_suffix(c.message)) {
-        return Current
-      }
-      return Indeterminate
-    }
-  }
-  if deficit {
+  if conditions.iter().any(fn(c) { c.corroborates_creation(event) }) {
     Current
   } else {
     Indeterminate

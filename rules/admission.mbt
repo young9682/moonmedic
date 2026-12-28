@@ -31,6 +31,21 @@ fn admission_payload(message : String) -> StringView {
 }
 
 ///|
+/// Compare the entire admission payload after removing API/controller wrappers.
+/// The caller must first bind the event to this controller by UID. Retries can
+/// have different generated Pod names, but a different denial is not a match.
+pub fn ConditionFact::corroborates_creation(
+  self : ConditionFact,
+  event : EventFact,
+) -> Bool {
+  guard is_create_failure(self) && event.is_failed_create() else {
+    return false
+  }
+  let cause = admission_payload(self.message)
+  !cause.is_empty() && cause == admission_payload(event.message)
+}
+
+///|
 fn classify_admission(message : String) -> AdmissionRejection {
   let payload = admission_payload(message)
   if payload.strip_prefix("exceeded quota: ") is Some(body) {

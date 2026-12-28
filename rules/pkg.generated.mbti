@@ -52,6 +52,7 @@ pub(all) struct ConditionFact {
   reason : String
   message : String
 }
+pub fn ConditionFact::corroborates_creation(Self, EventFact) -> Bool
 
 pub(all) enum ControllerOwner {
   NoReferences
