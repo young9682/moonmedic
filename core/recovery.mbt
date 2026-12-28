@@ -84,17 +84,168 @@ fn recovered_revision(
 }
 
 ///|
+/// Counts from the API and the Pod list can come from different reconciliations.
+/// A missing list cannot by itself invalidate an independently current rejection.
+fn condition_gap(
+  raw : Json,
+  active : Int32,
+  ready : Int32,
+  deployment : Bool,
+) -> String? {
+  let meta = field(raw, "metadata")
+  let generation = field(meta, "generation")
+  guard generation is Number(g, ..) &&
+    g > 0 &&
+    g <= 9007199254740991.0 &&
+    g.to_int64().to_double() == g &&
+    generation == field(field(raw, "status"), "observedGeneration") else {
+    return Some("控制器代次缺失、无效或不一致")
+  }
+  let desired = count(field(field(raw, "spec"), "replicas"))
+  if desired <= 0 || field(meta, "deletionTimestamp") != Json::null() {
+    return Some("控制器目标副本数未知、为零或正在删除")
+  }
+  for (key, lower) in [("replicas", active), ("readyReplicas", ready)] {
+    let value = field(field(raw, "status"), key)
+    if value != Json::null() && count(value) < lower {
+      return Some("status.\{key} 小于已核实的 Pod 数 \{lower} 或无效")
+    }
+  }
+  // Healthy old Pods alone do not rule out a blocked surge.
+  if ready >= desired &&
+    (!deployment || status_count(raw, "updatedReplicas") >= desired) {
+    return Some("已有足量就绪副本，无法确认仍需创建")
+  }
+  None
+}
+
+///|
+/// Filter before both direct condition rules and event corroboration. Keep
+/// discarded conditions as attributed evidence, even when there are no Events.
+fn scope_conditions(
+  snapshot : @snapshot.ClusterSnapshot,
+  facts : @rules.WorkloadFacts,
+  sets : Array[Json],
+  observed : Map[String, @rules.ReplicaObservation],
+  lines : Array[String],
+  refs : Array[@rules.Evidence],
+) -> @rules.WorkloadFacts {
+  let mut active = 0
+  let mut ready = 0
+  for _, obs in observed {
+    active += obs.active
+    ready += obs.ready
+  }
+  let by_name : Map[String, Json] = Map([])
+  for raw in sets {
+    if field(field(raw, "metadata"), "name") is String(name) {
+      // Do not choose between duplicate controller identities by list order.
+      by_name[name] = if by_name.contains(name) { Json::null() } else { raw }
+    }
+  }
+  let replicasets = facts.replicasets.map(fn(rs) {
+    let raw = by_name.get(rs.name).unwrap_or(Json::null())
+    let reason = if @rules.object_uid(raw) is Some(uid) &&
+      observed.get(uid) is Some(obs) {
+      condition_gap(raw, obs.active, obs.ready, false)
+    } else {
+      Some("无法确认控制器身份")
+    }
+    let conditions = rs.conditions.filter(fn(c) {
+      keep_failure(c, reason, "ReplicaSet", rs.name, lines, refs)
+    })
+    { ..rs, conditions, }
+  })
+  let reason = match snapshot.deployment {
+    Some(dep) => condition_gap(dep, active, ready, true)
+    None => Some("缺少 Deployment")
+  }
+  let conditions = facts.conditions.filter(fn(c) {
+    // Deployment can mirror a failing RS. A copied rejection cannot
+    // independently revive a discarded record from that RS.
+    let mirrored = refs
+      .iter()
+      .any(fn(r) {
+        r.resource_kind == "ReplicaSet" && r.observed_value == c.message
+      }) &&
+      !replicasets
+      .iter()
+      .any(fn(rs) {
+        rs.conditions
+        .iter()
+        .any(fn(other) {
+          other.type_ == "ReplicaFailure" &&
+          other.status == "True" &&
+          other.message == c.message
+        })
+      })
+    keep_failure(
+      c,
+      if mirrored {
+        Some("对应 RS 拒绝未获佐证")
+      } else {
+        reason
+      },
+      "Deployment",
+      facts.name,
+      lines,
+      refs,
+    )
+  })
+  { ..facts, replicasets, conditions, }
+}
+
+///|
+fn keep_failure(
+  c : @rules.ConditionFact,
+  gap : String?,
+  kind : String,
+  name : String,
+  lines : Array[String],
+  refs : Array[@rules.Evidence],
+) -> Bool {
+  guard c.type_ == "ReplicaFailure" && c.status == "True" && gap is Some(reason) else {
+    return true
+  }
+  lines.push(
+    "时效未判定，\{kind}/\{name} \{reason}，保留 \{c.reason} 条件：\{c.message}",
+  )
+  refs.push({
+    source: if kind == "Deployment" {
+      "deployment"
+    } else {
+      "replicaset"
+    },
+    resource_kind: kind,
+    object_name: name,
+    field_path: "status.conditions[ReplicaFailure].message",
+    observed_value: c.message,
+    observed_at: None,
+    resource_version: None,
+  })
+  false
+}
+
+///|
 /// Keep non-current evidence out of both the rules and the narrator.
 fn scope_rejections(
   snapshot : @snapshot.ClusterSnapshot,
   facts : @rules.WorkloadFacts,
   sets : Array[Json],
   observed : Map[String, @rules.ReplicaObservation],
+  confirmed : Map[String, @rules.ReplicaObservation],
 ) -> (@rules.WorkloadFacts, @rules.Finding?) {
-  guard facts.events.iter().any(fn(e) { e.is_failed_create() }) else {
-    return (facts, None)
+  let lines = []
+  let discarded = []
+  let facts = scope_conditions(
+    snapshot, facts, sets, confirmed, lines, discarded,
+  )
+  let revision = if discarded.is_empty() &&
+    facts.events.iter().any(fn(e) { e.is_failed_create() }) {
+    recovered_revision(snapshot, facts, sets, observed)
+  } else {
+    None
   }
-  let revision = recovered_revision(snapshot, facts, sets, observed)
   let failures : Array[@rules.EventFact] = []
   let events = facts.events.filter(fn(event) {
     if !event.is_failed_create() {
@@ -108,7 +259,9 @@ fn scope_rejections(
       }
     }
   })
-  guard !failures.is_empty() else { return (facts, None) }
+  guard !failures.is_empty() || !discarded.is_empty() else {
+    return (facts, None)
+  }
   let scoped = { ..facts, events, }
   // Unknown observations already contribute all counters to the collection
   // warning that will be merged with this record.
@@ -116,6 +269,9 @@ fn scope_rejections(
     []
   } else {
     facts.replica_evidence.copy()
+  }
+  for item in discarded {
+    refs.push(item)
   }
   for event in failures {
     refs.push({
@@ -136,7 +292,8 @@ fn scope_rejections(
         title: "证据不足，无法确认创建拒绝是否仍然有效",
         detail: "请核对当前控制器条件和新版副本状态后重新采集。",
         confidence: 0.2,
-        evidence: failures.map(fn(e) {
+        evidence: lines +
+        failures.map(fn(e) {
           "时效未判定，保留拒绝记录 " + e.text()
         }),
         evidence_refs: refs,
