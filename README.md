@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.25 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.26 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -171,7 +171,7 @@ moon run cmd/main -- prod payments-api
 
 事件必须指向当前对象。工具核对类型、名称和双方的有效 UID，并排除命名空间冲突。旧快照若只有对象名，事件不能用于归因。针对 Pod 的事件过滤也遵循这一规则。
 
-例如，同名 RS 重建后，当前 RS 只报告普通校验失败，旧 RS 曾被配额拒绝。若旧事件的 `involvedObject.uid` 丢失，即使配额仍为 10/10，工具也只把配额标为满载，保留可核实的创建失败，提示 `insufficient_evidence`，不会据此建议 `hard ≥11`。当前 RS 自身的 `ReplicaFailure=True / FailedCreate` 条件可以独立佐证拒绝。已核实的零实例结论不依赖该事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
+同名 RS 重建后，旧事件丢失 `involvedObject.uid` 时，即使配额为 10/10，也只保留容量提醒和缺证提示。新 RS 的普通校验事件若无失败条件佐证，保留原文，时效未判定。当前 RS 自身的 `ReplicaFailure=True / FailedCreate` 条件可以独立解释拒绝。已核实的零实例结论不依赖事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
 
 ### 发布恢复后，怎样看待旧的拒绝记录
 
@@ -179,9 +179,11 @@ moon run cmd/main -- prod payments-api
 
 | 状态 | 判断依据与输出 |
 |---|---|
-| 当前拒绝 | 当前控制器报告创建失败，或可信的副本缺口与归属事件相互印证。按证据报告原因和机制。 |
+| 当前拒绝 | 同一控制器报告创建失败。事件须与该条件的拒绝正文完整一致才参与当前归因。比较时去掉标准创建前缀和 Pod 名称包装，保留配额名、数值等差异。 |
 | 已恢复 | 两级控制器代次、模板、计数和 Pod 就绪状态共同证明新版全部可用，旧版清空，无当前失败条件。旧拒绝记为 `historical_failed_create`（`related`），满额时保留 `quota_at_capacity`。 |
-| 时效未判定 | 事件身份可信，但缺少当前失败和完整恢复的证据。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
+| 时效未判定 | 事件身份可信，但无法确认恢复，且当前失败条件缺失或与该事件不符。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
+
+**副本数和拒绝原因分别判断。** 例如目标 2 个副本、实际 1 个，配额已从 1/1 放宽到 1/4，当前 RS 改报 Webhook 拒绝。旧配额事件仍可查，但无法解释当前失败。若当前条件明确报告配额不足，工具再核对配额用量和副本数，决定能否建议新的上限。[0/2、1/2、2/2 对照](eval/README.md#副本缺口与当前拒绝)
 
 例如，3/3 和 1/1 已完成的发布仅丢失 `status.updatedReplicas` 时，路径模型仍能依据 RS 和 Pod 报告已到达目标。事件时效需要独立核实。Pod LIST 返回 403 或列表截断时，采集缺口与可核验的拒绝记录一起保留。只提高配额得到未来路径时，控制器正在报告的失败仍有效。[两组实测与缺证对照](eval/README.md#发布恢复与历史拒绝)
 
@@ -193,7 +195,7 @@ moon run cmd/main -- prod payments-api
 
 若观察到的非终态 Pod 数大于零但少于目标，Deployment 和各归属 RS 的代次须完整且各自一致，实际副本数须与观察到的活动 Pod 相符。否则仅报告观察下限，保留有依据的配额拒绝，暂停精确估算和路径推演。例如目标 3、配额 2/2、两副本就绪时建议 `hard ≥3`。漏采一个 Pod 且控制器计数缺失时，不会误报 `hard ≥4`。只有终态 Pod 时，精确估算仍需控制器佐证非终态 Pod 数为零。
 
-估算上限时，ResourceQuota 必须与目标同命名空间，名称唯一且匹配拒绝事件。缺失身份、跨命名空间或同名重复时，报告保留拒绝事件，提示证据不足，不用该对象的状态佐证拒绝。带作用域的配额不按整个命名空间估算。
+估算上限时，ResourceQuota 必须与目标同命名空间，名称唯一且匹配当前拒绝记录。缺失身份、跨命名空间或同名重复时，报告保留拒绝事件，提示证据不足，不用该对象的状态佐证拒绝。带作用域的配额不按整个命名空间估算。
 
 无作用域的 `pods` 配额要求 `spec.hard.pods` 与 `status.hard.pods` 一致。用量下限统计同命名空间内 UID 唯一、处于 Running 或 Pending 的 Pod，包含其他工作负载。已确认终态的 Pod 或明确位于其他命名空间且无归属冲突的 Pod 不计入。其余 Pod 的命名空间或阶段缺失、无效或未知时，报告会指出缺失的证据，暂停上限建议。其他工作负载的占用不明不推翻已核实的目标零实例。
 
@@ -225,7 +227,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 87 个测试
+moon test          # 88 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py

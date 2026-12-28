@@ -1,6 +1,6 @@
 name = "young9682/moonmedic"
 
-version = "0.1.25"
+version = "0.1.26"
 
 readme = "README.md"
 

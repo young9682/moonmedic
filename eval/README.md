@@ -57,7 +57,7 @@ bash eval/scripts/run-all.sh     # 离线回放 + 断言(不需要集群)
 
 ## 指标口径
 
-单测 87 项，离线 CLI 回放 15 项。除表中十项外，rollout A–E 使用无拒绝消息的配对快照，每次只变更一项。A 满额受阻，B 增加 surge 仍受阻，C 允许先退旧后可行，D 增加一个 Pod 名额后可行，E 依赖外部终止 Pod 释放名额。可行案例按顺序断言完整动作序列。另有 148 组健康起始状态的可达性校验。运行 `python eval/scripts/check-rollout-inputs.py` 可验证输入边界、百分比策略、历史 RS 和重叠配额。
+单测 88 项，离线 CLI 回放 15 项。除表中十项外，rollout A–E 使用无拒绝消息的配对快照，每次只变更一项。A 满额受阻，B 增加 surge 仍受阻，C 允许先退旧后可行，D 增加一个 Pod 名额后可行，E 依赖外部终止 Pod 释放名额。可行案例按顺序断言完整动作序列。另有 148 组健康起始状态的可达性校验。运行 `python eval/scripts/check-rollout-inputs.py` 可验证输入边界、百分比策略、历史 RS 和重叠配额。
 
 滚动模型要求唯一匹配当前模板的 RS、最多一个尚未清空的旧 RS，以及健康的旧版活动副本。其他历史 RS 必须满足期望副本为 0、状态计数为 0、无归属的非终态 Pod，输出会列出这些 RS 的证据。仍在终止的旧 Pod 会占用名额，多个旧 RS 尚未清空或证据不足时报告未判定。模型假定其他常驻用量固定、新 Pod 可用、缩容后名额最终释放。搜索达到 10,000 个状态时报告未判定。
 
@@ -90,6 +90,18 @@ CI 的 [控制器实测脚本](scripts/rollout-kind.sh) 使用一次性 Kubernet
 - `occupancy-rs-*` 删除目标 RS 命名空间，`occupancy-both-*` 再删除 Deployment 命名空间。两组均不能判零或估算上限。
 - `identity-zero-replicaset-namespace` 将 E04 的目标 RS 移到其他命名空间。另用两个 Ready Pod 的输入分别移动归属 RS 或 Pod。三例都只报证据不足并以 1 退出。
 
+## 副本缺口与当前拒绝
+
+`check-pod-evidence.py` 从 E02 派生 `cause-<副本数>-<条件>-<事件顺序>`。快照与受控 API 各 60 组，均检查 JSON 和 Markdown。目标为 2，实际 0、1、2。每种副本数分别检查五种输入。
+
+| 条件 | 预期 |
+|---|---|
+| `clear`、`full` | 没有当前失败条件，配额分别为有余量和满额。副本少或满额都不能独立证明旧拒绝仍然有效。 |
+| `webhook`、`limit` | 当前条件为 Webhook 或 LimitRange 拒绝。只保留有依据的失败，旧配额记录不触发配额根因和上限建议。 |
+| `quota` | 当前请求仍被配额拒绝，命名空间已用 2/2。实际 0、1 时分别建议 `hard ≥4`、`hard ≥3`，实际 2 时不建议扩容。 |
+
+`base` 不加旧事件，`old` 加一条旧配额事件，`first` 与 `last` 以相反次序加入两条旧拒绝。每个入口比较 45 对结果，当前根因、置信度和包含配额建议的详情须与基准一致。确认恢复时保留历史事件，其余未匹配事件归入缺证记录。比较依据为同一控制器的失败条件及拒绝正文，不按事件时间排序。
+
 ## 发布恢复与历史拒绝
 
 `check-pod-evidence.py` 直接读取[上版 kind 原始归档](results/mooncakes-0.1.24-rollout-evidence.zip)。两组 `recovery-3` 和 `recovery-1` 分别来自提额后 3/3、保持配额后 1/1 的实测。离线和受控 API 入口都检查 JSON 和 Markdown，各有 48 个场景。
@@ -111,8 +123,9 @@ CI 还会在新建的 kind 集群重复受阻和恢复，分别保存 `final-dia
 
 用 `check-pod-evidence.py` 从 R05 和 E03 生成两组对照。离线前缀为 `offline-`，受控 API 前缀为 `api-`。每组的九个变体分别验证旧 UID、缺失、空串、空白、数字、null、当前 UID、事件命名空间冲突和独立的 RS 条件。
 
-- `eventuid-r05-missing` 仍有当前 RS 的通用校验失败。旧事件丢失 UID 时只保留可验证的创建失败、零实例和配额满载，提示身份缺证，不能用它推导 `hard ≥11`。
-- `eventuid-e03-missing` 保留零实例，缺证事件不能证明 LimitRange 拒绝。两组中的 `current` 和 `condition` 分别用有效事件和 RS 条件独立证明拒绝。
+- `eventuid-r05-missing` 保留新 RS 的普通校验失败原文。旧事件丢失 UID 时，保留零实例、配额满载及缺证提示，不能用它推导 `hard ≥11`。
+- `eventuid-e03-missing` 保留零实例，缺证事件不能证明 LimitRange 拒绝。两组的 `current` 只有 UID 匹配，无当前条件，不能归因。`condition` 使用当前 RS 条件独立证明拒绝。
+- `deleting-present-*` 只保留事件，`deleting-confirmed-*` 再提供 RS 当前失败条件。后者在计数完整时可以建议 `hard ≥2`。
 - `standalone-terminal` 给 E01 增加无归属的 Succeeded Pod。在未找到目标 Pod 时，无法区分独立对象与归属漏采。保留已核实的拒绝，暂停判零和精确建议。
 
 `two-ready-control` 以 E02 派生两个就绪副本，使用 kind 双副本对照中的九项状态字段。移除整个 Pod 列表的内容，保留代次，逐一回放 `readygrid-000000000` 到 `readygrid-111111111`。由低位到高位，1 表示删除 Deployment 的 availableReplicas、conditions、readyReplicas、replicas、updatedReplicas，再删除 RS 的 availableReplicas、fullyLabeledReplicas、readyReplicas、replicas。每个入口的 512 组都应只报告 `insufficient_evidence`。
