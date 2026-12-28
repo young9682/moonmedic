@@ -44,6 +44,7 @@ fn recovered_revision(
   snapshot : @snapshot.ClusterSnapshot,
   facts : @rules.WorkloadFacts,
   sets : Array[Json],
+  revision : Json?,
   observed : Map[String, @rules.ReplicaObservation],
 ) -> String? {
   let n = facts.desired
@@ -51,7 +52,8 @@ fn recovered_revision(
     facts.pod_observation() is Positive(_) &&
     facts.non_terminal_pod_count == n &&
     snapshot.deployment is Some(dep) &&
-    template(dep) is Some(target) &&
+    revision is Some(new_rs) &&
+    @rules.object_uid(new_rs) is Some(new_uid) &&
     namespace_membership(dep, snapshot.ns) is Here &&
     settled_controller(dep) &&
     status_count(dep, "updatedReplicas") == n &&
@@ -62,12 +64,11 @@ fn recovered_revision(
   let mut current : String? = None
   for rs in sets {
     guard settled_controller(rs) &&
-      template(rs) is Some(candidate) &&
       @rules.object_uid(rs) is Some(uid) &&
       observed.get(uid) is Some(pods) else {
       return None
     }
-    if candidate == target {
+    if uid == new_uid {
       guard current is None &&
         pods.active == n &&
         pods.ready == n &&
@@ -117,6 +118,7 @@ fn condition_gap(raw : Json, active : Int32, ready : Int32) -> String? {
 fn creation_context_gap(
   dep : Json,
   sets : Array[Json],
+  revision : Json?,
   verified_zero : Bool,
 ) -> String? {
   let mut sum = 0L
@@ -147,6 +149,37 @@ fn creation_context_gap(
       return Some("Deployment status.\{key} 与归属 RS 合计冲突")
     }
   }
+  let desired = count(field(field(dep, "spec"), "replicas"))
+  guard revision is Some(new_rs) else {
+    // Legacy single-RS snapshots can establish an aggregate shortfall
+    // without claiming to identify a rollout or a completed revision.
+    if sets.length() == 1 &&
+      sum < desired.to_int64() &&
+      field(field(dep, "spec"), "template") == Json::null() &&
+      field(field(sets[0], "spec"), "template") == Json::null() {
+      return None
+    }
+    return Some(
+      "无法唯一确认新版 ReplicaSet，不能核实创建失败",
+    )
+  }
+  let actual = count(field(field(new_rs, "status"), "replicas"))
+  match field(status, "updatedReplicas") {
+    Null =>
+      // A blocked surge can have zero updated replicas (omitted by the API)
+      // while all old replicas serve traffic. Require independent evidence.
+      if sum >= desired.to_int64() &&
+        status_count(dep, "unavailableReplicas") <= 0 {
+        return Some(
+          "活动数已覆盖目标，缺少新版计数和不可用副本佐证",
+        )
+      }
+    value if count(value) != actual =>
+      return Some(
+        "Deployment 新版副本数与新版 RS 活动副本数不一致",
+      )
+    _ => ()
+  }
   None
 }
 
@@ -156,7 +189,6 @@ fn creation_context_gap(
 fn creation_gap(
   raw : Json,
   obs : @rules.ReplicaObservation,
-  dep : Json,
   shared_gap : String?,
 ) -> String? {
   if shared_gap is Some(_) {
@@ -178,13 +210,6 @@ fn creation_gap(
       return Some("RS status.\{key} 与活动副本数冲突")
     }
   }
-  // Old Pods can serve the entire workload during a blocked surge. Only
-  // compare the updated count with the matching revision.
-  if template(dep) is Some(target) &&
-    template(raw) == Some(target) &&
-    status_count(dep, "updatedReplicas") > total {
-    return Some("Deployment 新版副本数超过当前 RS 活动副本数")
-  }
   None
 }
 
@@ -192,7 +217,8 @@ fn creation_gap(
 /// Filter before both direct condition rules and event corroboration. Keep
 /// discarded conditions as attributed evidence, even when there are no Events.
 fn scope_conditions(
-  snapshot : @snapshot.ClusterSnapshot,
+  dep : Json,
+  revision : Json?,
   facts : @rules.WorkloadFacts,
   sets : Array[Json],
   observed : Map[String, @rules.ReplicaObservation],
@@ -212,10 +238,10 @@ fn scope_conditions(
       by_name[name] = if by_name.contains(name) { Json::null() } else { raw }
     }
   }
-  let dep = snapshot.deployment.unwrap_or(Json::null())
   let shared_gap = creation_context_gap(
     dep,
     sets,
+    revision,
     facts.pod_observation() is Zero,
   )
   let mut needs_creation = false
@@ -223,7 +249,7 @@ fn scope_conditions(
     let raw = by_name.get(rs.name).unwrap_or(Json::null())
     let reason = if @rules.object_uid(raw) is Some(uid) &&
       observed.get(uid) is Some(obs) {
-      creation_gap(raw, obs, dep, shared_gap)
+      creation_gap(raw, obs, shared_gap)
     } else {
       Some("无法确认控制器身份")
     }
@@ -317,12 +343,14 @@ fn scope_rejections(
 ) -> (@rules.WorkloadFacts, @rules.Finding?) {
   let lines = []
   let discarded = []
+  let dep = snapshot.deployment.unwrap_or(Json::null())
+  let current = current_revision(dep, sets)
   let facts = scope_conditions(
-    snapshot, facts, sets, confirmed, lines, discarded,
+    dep, current, facts, sets, confirmed, lines, discarded,
   )
   let revision = if discarded.is_empty() &&
     facts.events.iter().any(fn(e) { e.is_failed_create() }) {
-    recovered_revision(snapshot, facts, sets, observed)
+    recovered_revision(snapshot, facts, sets, current, observed)
   } else {
     None
   }

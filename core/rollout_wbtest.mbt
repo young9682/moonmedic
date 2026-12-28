@@ -87,3 +87,43 @@ test "quota plan abstains when the search cannot prove a minimum" {
     fail("a search limit cannot prove the required quota")
   }
 }
+
+///|
+test "revision identity requires one template and cannot contradict the revision" {
+  let dep : Json = {
+    "metadata": { "annotations": { "deployment.kubernetes.io/revision": "2" } },
+    "spec": {
+      "replicas": 1,
+      "template": { "metadata": { "labels": { "app": "web" } }, "spec": {} },
+    },
+  }
+  let current : Json = {
+    "metadata": { "uid": "new" },
+    "spec": {
+      "template": {
+        "metadata": { "labels": { "app": "web", "pod-template-hash": "v2" } },
+        "spec": {},
+      },
+    },
+  }
+  let conflict : Json = {
+    "metadata": {
+      "uid": "old",
+      "annotations": { "deployment.kubernetes.io/revision": "1" },
+    },
+    "spec": {
+      "template": { "metadata": { "labels": { "app": "web" } }, "spec": {} },
+    },
+  }
+  let missing : Json = {
+    "metadata": {
+      "uid": "other",
+      "annotations": { "deployment.kubernetes.io/revision": "2" },
+    },
+  }
+  assert_true(current_revision(dep, [current]) == Some(current))
+  assert_true(current_revision(dep, [conflict]) is None)
+  assert_true(current_revision(dep, [missing]) is None)
+  assert_true(current_revision(dep, [current, missing]) is None)
+  assert_true(current_revision(dep, [current, current]) is None)
+}

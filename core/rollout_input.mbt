@@ -41,6 +41,38 @@ fn template(raw : Json) -> Json? {
 }
 
 ///|
+/// Resolve the same owned RS for both failure and recovery decisions.
+/// A missing template is not proof that a candidate belongs to an older rollout.
+fn current_revision(dep : Json, sets : Array[Json]) -> Json? {
+  guard template(dep) is Some(target) else { return None }
+  let revision_key = "deployment.kubernetes.io/revision"
+  let expected = field(
+    field(field(dep, "metadata"), "annotations"),
+    revision_key,
+  )
+  let mut current = None
+  for rs in sets {
+    guard template(rs) is Some(candidate) else { return None }
+    if candidate == target {
+      guard current is None && @rules.object_uid(rs) is Some(_) else {
+        return None
+      }
+      // A contradictory revision can veto a template match. Revision
+      // annotations alone never establish identity.
+      let seen = field(
+        field(field(rs, "metadata"), "annotations"),
+        revision_key,
+      )
+      if expected != Json::null() && seen != Json::null() && seen != expected {
+        return None
+      }
+      current = Some(rs)
+    }
+  }
+  current
+}
+
+///|
 fn has_zero_replicas(rs : Json) -> Bool {
   count(field(field(rs, "spec"), "replicas")) == 0 &&
   count(field(field(rs, "status"), "replicas")) == 0 &&
@@ -160,15 +192,17 @@ fn rollout_finding(
     is Some((surge, unavailable)) else {
     return Err("需要有效的整数或百分比发布参数")
   }
-  guard template(dep) is Some(target) &&
-    @rules.object_uid(dep) is Some(dep_uid) &&
+  guard @rules.object_uid(dep) is Some(dep_uid) &&
     !dep_uid.is_empty() &&
     field(field(dep, "metadata"), "namespace") == Json::string(s.ns) &&
     field(field(dep, "metadata"), "name") == Json::string(s.target_name) else {
-    return Err("缺少模板或 Deployment UID")
+    return Err("缺少 Deployment 身份")
   }
   let owned : Map[String, Bool] = Map([])
-  let current : Array[(String, Json)] = []
+  guard current_revision(dep, sets) is Some(new_rs) &&
+    @rules.object_uid(new_rs) is Some(new_uid) else {
+    return Err("无法唯一识别新旧模板")
+  }
   let previous : Array[(String, Json)] = []
   for rs in sets {
     let meta = field(rs, "metadata")
@@ -180,20 +214,14 @@ fn rollout_finding(
       !owned.contains(uid) else {
       return Err("RS 归属不完整")
     }
-    guard template(rs) is Some(rs_template) else {
-      return Err("无法唯一识别新旧模板")
-    }
     owned[uid] = true
-    if rs_template == target {
-      current.push((uid, rs))
-    } else {
+    if uid != new_uid {
       previous.push((uid, rs))
     }
   }
-  guard current.length() == 1 && previous.length() > 0 else {
+  guard previous.length() > 0 else {
     return Err("无法唯一识别新旧模板")
   }
-  let (new_uid, new_rs) = current[0]
   let active_pods : Map[String, Int32] = Map([])
   let retiring_pods : Map[String, Int32] = Map([])
   let mut other_retiring = 0
