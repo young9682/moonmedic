@@ -105,7 +105,7 @@ ClusterSnapshot →│ core(确定性证据引擎)       │→ Diagnosis
 ```bash
 mkdir -p _build/consumer/bin
 moon update
-moon install young9682/moonmedic/cmd/main@0.1.27 --bin "$PWD/_build/consumer/bin"
+moon install young9682/moonmedic/cmd/main@0.1.28 --bin "$PWD/_build/consumer/bin"
 _build/consumer/bin/main --snapshot eval/fixtures/e01-quota-zero-pods.snapshot.json --json
 ```
 
@@ -171,20 +171,21 @@ moon run cmd/main -- prod payments-api
 
 事件必须指向当前对象。工具核对类型、名称和双方的有效 UID，并排除命名空间冲突。旧快照若只有对象名，事件不能用于归因。针对 Pod 的事件过滤也遵循这一规则。
 
-同名 RS 重建后，旧事件丢失 `involvedObject.uid` 时，即使配额为 10/10，也只保留容量提醒和缺证提示。新 RS 的普通校验事件若无失败条件佐证，保留原文，时效未判定。通过代次和副本核验的 RS 的 `ReplicaFailure=True / FailedCreate` 条件可以独立解释拒绝。已核实的零实例结论不依赖事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
+同名 RS 重建后，旧事件丢失 `involvedObject.uid` 时，即使配额为 10/10，也只保留容量提醒和缺证提示。新 RS 的普通校验事件若无失败条件佐证，保留原文，时效未判定。RS 的 `ReplicaFailure=True / FailedCreate` 条件通过代次和活动副本缺口核验后，即使没有事件也可以解释拒绝。已核实的零实例结论不依赖事件。[R05、E03 与状态删除对照](eval/README.md#事件身份与状态删除回归)
 
 ### 发布恢复后，怎样看待旧的拒绝记录
 
 恢复后，旧的 `FailedCreate` 事件和 `ReplicaFailure` 条件可能同时存在。工具先检查条件，再用合格的条件核对事件。即使事件列表为空，也要先判断条件是否仍然有效。
 
 - Deployment 和每个 RS 分别核对自身的 `metadata.generation` 和 `status.observedGeneration`。缺失、无效或不一致时，该控制器的失败条件只作记录。目标数未知、为零或正在删除的控制器同样处理。
-- 若已确认的活动或就绪 Pod 多于控制器相应的显式计数，或 RS 已有足量就绪副本，保留原文并提示证据不足。Deployment 还要检查新版副本数，避免把旧副本可用当作发布完成。漏采 Pod 本身不能推翻另有依据的当前拒绝。
+- **先确认还需要创建 Pod。** RS 必须明确报告 `status.replicas < spec.replicas`。两个目标副本都已创建，即使其中一个 Pending 或缺少 Ready，也不能用残留的失败条件判定配额正在阻止创建。
+- 核对归属 RS 的活动副本合计和 Deployment 总数，并用就绪、可用、新版计数检查冲突。Deployment 省略总数时，仅在 RS 合计为零且另有可靠的零实例证据或明确的不可用副本时继续。滚动发布中旧 Pod 仍可用，新版 RS 也可能确实缺副本。
+- **证据减少不能单独产生新根因。** 监测丢失、403 或列表截断时，保留来自一致控制器计数的独立证据。证据不足时保留拒绝原文，暂停当前归因。单次快照无法识别所有来源同时返回相互吻合的旧状态。[四条不变量与反例](eval/README.md#创建失败与证据缺失)
 - 例如，当前 RS 在 1/2 时报告 Webhook 拒绝，已缩容到 0 的旧 RS 还留有配额失败。即使当前用量为 2/2，也只提示配额已满和已核实的创建失败，不据此建议提高上限。[控制器条件对照](eval/README.md#控制器失败条件的时效)
-
 
 | 状态 | 判断依据与输出 |
 |---|---|
-| 当前拒绝 | 同一控制器报告创建失败。事件须与该条件的拒绝正文完整一致才参与当前归因。比较时去掉标准创建前缀和 Pod 名称包装，保留配额名、数值等差异。 |
+| 当前拒绝 | 存在可验证的 RS 创建缺口，且控制器仍报告失败。事件须与该条件的拒绝正文完整一致才参与当前归因。比较时去掉标准创建前缀和 Pod 名称包装，保留配额名、数值等差异。 |
 | 已恢复 | 两级控制器代次、模板、计数和 Pod 就绪状态共同证明新版全部可用，旧版清空，无当前失败条件。旧拒绝记为 `historical_failed_create`（`related`），满额时保留 `quota_at_capacity`。 |
 | 时效未判定 | 条件本身不可靠，或事件身份可信但既无法确认恢复也无匹配的当前条件。将原文及可用时间戳放入 `insufficient_evidence`，不凭该事件报告当前根因或创建失败。 |
 
@@ -232,7 +233,7 @@ python eval/scripts/check-moonc.py  # 读取 moonc -v 并检查最低版本
 moon fmt --check   # 格式
 moon check --deny-warn  # 类型检查，警告视为错误
 moon build cmd/main
-moon test          # 89 个测试
+moon test          # 90 个测试
 bash eval/scripts/run-all.sh
 python -X utf8 eval/scripts/check-pod-evidence.py
 python -X utf8 eval/scripts/check-rollout-inputs.py
