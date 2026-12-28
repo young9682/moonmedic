@@ -1368,7 +1368,11 @@ def check_generation_cause(case, result, markdown, label):
     # not erase an independently current RS rejection.
     rs = case["replicasets"][0]
     generation = rs["metadata"].get("generation")
-    if generation and generation == rs["status"].get("observedGeneration"):
+    total = rs["status"].get("replicas")
+    dep = case["deployment"]["status"]
+    supported = total is not None and (dep.get("replicas") == total or
+                ("replicas" not in dep and total == 0 and dep.get("unavailableReplicas", 0) > 0))
+    if supported and generation and generation == rs["status"].get("observedGeneration"):
         assert "quota_exceeded" in result and "replicaset_create_failed" in result, label
         assert "[quota_exceeded]" in markdown, label
     else:
@@ -1598,6 +1602,117 @@ def check_condition(label, expected, result, markdown):
         check_discarded(result, markdown, label, "deployment" if expected.startswith("dep-") else "replicaset")
 
 
+def monotone_cases(replay):
+    """Compare evidence deletions with an intact parent, never just a case count."""
+    def variants(name, seed, index, expected):
+        uid = seed["deployment"]["metadata"]["uid"]
+        owners = {rs["metadata"]["uid"] for rs in seed["replicasets"]
+                  if any(ref["uid"] == uid for ref in rs["metadata"]["ownerReferences"])}
+        for events in ("events", "none"):
+            baseline = []
+            for loss in ("base", "flag", "condition", "allready", "denied",
+                         "page", "empty", "rstotal", "both"):
+                case = copy.deepcopy(seed)
+                status = case.setdefault("data_status", {})
+                if events == "none":
+                    case["events"] = []
+                    status["events"] = "empty"
+                if loss in ("flag", "condition", "allready"):
+                    pods = [p for p in case["pods"] if any(ref["uid"] in owners
+                            for ref in p["metadata"].get("ownerReferences", []))]
+                    assert pods, name
+                    if loss == "flag":
+                        ready = next(c for c in pods[0]["status"]["conditions"] if c["type"] == "Ready")
+                        del ready["status"]
+                    else:
+                        for pod in (pods if loss == "allready" else pods[:1]):
+                            del pod["status"]["conditions"]
+                if loss in ("denied", "page", "empty", "both"):
+                    case["pods"] = []
+                    status["pods"] = {
+                        "denied": {"state": "unavailable", "reason": "HTTP 403 Forbidden"},
+                        "page": {"state": "truncated", "seen": 0},
+                    }.get(loss, "empty")
+                if loss in ("rstotal", "both"):
+                    del case["replicasets"][index]["status"]["replicas"]
+                replay(f"mono-{name}-{events}-{loss}", case, (expected, loss, baseline), ())
+
+    with zipfile.ZipFile(ROOT / "eval/results/mooncakes-0.1.27-rollout-evidence.zip") as archive:
+        for n, prefix in ((1, "fixed-quota-"), (3, "")):
+            blocked = json.loads(archive.read(prefix + "blocked.json"))
+            done = json.loads(archive.read(prefix + "recovered.json"))
+            before = next(i for i, r in enumerate(blocked["replicasets"])
+                          if any(c["reason"] == "FailedCreate" for c in r["status"].get("conditions", [])))
+            failed = blocked["replicasets"][before]
+            index = next(i for i, r in enumerate(done["replicasets"])
+                         if r["metadata"]["uid"] == failed["metadata"]["uid"])
+            assert done["deployment"]["status"]["availableReplicas"] == n
+            variants(f"{n}-blocked", blocked, before, "blocked")
+            for mode in ("clean", "object", "status", "residual"):
+                seed = copy.deepcopy(done)
+                if mode == "object":
+                    seed["replicasets"][index] = failed
+                elif mode == "status":
+                    seed["replicasets"][index]["status"] = failed["status"]
+                elif mode == "residual":
+                    seed["replicasets"][index]["status"]["conditions"] = failed["status"]["conditions"]
+                variants(f"{n}-{mode}", seed, index, mode)
+
+    # An active, non-ready Pod already occupies a replica. Compare an actual
+    # shortage with the same two active Pods in three readiness states.
+    for mode in ("short", "ready", "running", "pending"):
+        seed = two_ready()
+        if mode != "short":
+            ready = 2 if mode == "ready" else 1
+            for obj in (seed["deployment"], seed["replicasets"][0]):
+                obj["spec"]["replicas"] = 2
+                obj["status"].update(readyReplicas=ready, availableReplicas=ready)
+            seed["deployment"]["status"]["unavailableReplicas"] = 2 - ready
+            if ready == 1:
+                seed["pods"][1]["status"] = {
+                    "phase": mode.capitalize(), "conditions": [{"type": "Ready", "status": "False"}],
+                }
+        variants(f"2-{mode}", seed, 0, mode)
+
+    for name in ("r01-quota-missing-resources", "r02-generic-validation",
+                 "r03-webhook-with-saturation", "r04-unmatched-quota"):
+        case = fixture(name)
+        case.setdefault("limit_ranges", [])
+        del case["replicasets"][0]["status"]["replicas"]
+        del case["deployment"]["status"]
+        replay("mono-" + name[:3], case, ("legacy", "base", []), ())
+
+
+def check_monotone(label, expected, result, markdown):
+    mode, loss, baseline = expected
+    causes = {k for k, v in result.items() if v["layer"] in ("root_cause", "mechanism")}
+    if loss == "base":
+        baseline.append(causes)
+    else:
+        assert causes <= baseline[0], (label, causes, baseline)
+    assert "workload_no_pods" not in result, label
+    if loss in ("denied", "page"):
+        marker = "403" if loss == "denied" else "truncated"
+        assert marker in markdown and "insufficient_evidence" in result, label
+    if mode in ("blocked", "short") and loss not in ("rstotal", "both"):
+        assert {"quota_exceeded", "replicaset_create_failed"} <= causes, label
+        assert "[quota_exceeded]" in markdown, label
+        if mode == "blocked" and loss == "base":
+            assert "rollout_blocked" in result, label
+        if mode == "short" and loss == "base":
+            assert "hard ≥3" in markdown, label
+    else:
+        assert not causes and "hard ≥" not in markdown, (label, causes)
+        if mode != "clean":
+            check_discarded(result, markdown, label)
+        elif loss == "base" and "-events-" in label:
+            assert "historical_failed_create" in result, label
+    if loss in ("denied", "page", "empty", "rstotal", "both"):
+        assert "hard ≥" not in markdown, label
+    if "已达到替换目标" in markdown:
+        assert not causes, label
+
+
 def recovery_cases(replay):
     # The release archive is checked into Git. Replay unchanged kind objects
     # before deriving controls, including the second Deployment in the 1/1 run.
@@ -1726,6 +1841,7 @@ def check_recovery(label, expected, result, markdown):
 
 
 def run_combinations(replay):
+    monotone_cases(replay)
     condition_cases(replay)
     cause_cases(replay)
     recovery_cases(replay)
@@ -1846,7 +1962,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
             assert "truncated" in markdown, label
         if not zero:
             assert "hard ≥" not in markdown, label
-    if "-guard-" in label:
+    if "-mono-" in label:
+        check_monotone(label, expected, result, markdown)
+    elif "-guard-" in label:
         check_condition(label, expected, result, markdown)
     elif "-cause-" in label:
         check_cause(label, expected, result, markdown)
@@ -2022,7 +2140,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         event_only_gap = label.endswith(("-reject-0-01", "-reject-1-01"))
         if event_only_gap:
             check_uncertain_event(result, label)
-        has_failure = not (label.endswith("-00") or event_only_gap)
+        has_failure = label.endswith(("-reject-1-10", "-reject-1-11"))
+        if label.endswith(("-reject-0-10", "-reject-0-11")):
+            check_discarded(result, markdown, label)
         assert ("replicaset_create_failed" in result) == has_failure, label
         assert ("quota_exceeded" in result) == has_failure, label
         if expected == "zero":
@@ -2042,6 +2162,9 @@ def check_combination(label, case, expected, args, env=None, responses=None, par
         assert "workload_no_pods" not in result and "[workload_no_pods]" not in markdown, label
         if "-e02-" in label and "-no-status" in label:
             check_uncertain_event(result, label)
+        elif "-e02-lost-counts-" in label:
+            check_generation_cause(case, result, markdown, label)
+            assert "hard ≥" not in markdown, label
         elif "-e02-" in label:
             quota = result["quota_exceeded"]
             if expected == "positive":
